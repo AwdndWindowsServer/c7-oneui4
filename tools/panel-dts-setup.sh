@@ -80,13 +80,65 @@ else
 EOF
 fi
 
-echo "[panel-dts] 打开 CONFIG_PANEL_S6E3FA3_AMS568HN31_FHD"
-if ! grep -q '^CONFIG_PANEL_S6E3FA3_AMS568HN31_FHD=y' "$DEFCONFIG"; then
-  echo 'CONFIG_PANEL_S6E3FA3_AMS568HN31_FHD=y' >> "$DEFCONFIG"
-fi
-# 只留一个面板：AMS598KH01 那版不是 chn 的屏，别把它一起编进去
+# ---------------------------------------------------------------------------
+# 配置自检：必须确保 samsung/ 面板框架真的被编进来
+#
+# 踩过的坑：第 7 次内核构建在这里挂了
+#   ld.lld: error: undefined symbol: get_lcd_attached
+#   >>> referenced by abov_touchkey_16xx.c:1515
+# 说明 drivers/video/fbdev/msm/samsung/ 整个目录没参与编译（日志里连一条
+# samsung/ 的 CC 都没有），即 CONFIG_FB_MSM_MDSS_SAMSUNG 在 .config 里不是 y。
+# defconfig 里写了却没生效的常见原因：文件末尾没有换行，printf >> 把新行粘到
+# 上一行尾部，kconfig 认不出来直接丢弃。所以这里先补换行，再写配置。
+echo "[panel-dts] 修 defconfig 并强制打开面板框架"
+DEFCONFIG="$DEFCONFIG"
+[ -n "$(tail -c 1 "$DEFCONFIG")" ] && printf '\n' >> "$DEFCONFIG"
+
+add_def() {
+  grep -qxF "$1" "$DEFCONFIG" || printf '%s\n' "$1" >> "$DEFCONFIG"
+}
+add_def 'CONFIG_FB_MSM_MDSS=y'
+add_def 'CONFIG_FB_MSM_MDSS_SAMSUNG=y'
+add_def 'CONFIG_PANEL_S6E3FA3_AMS568HN31_FHD=y'
+# 只留一个面板：AMS598KH01 / AMS520MV01 那两版不是 chn 的屏，别一起编
 sed -i '/^CONFIG_PANEL_S6E3FA3_AMS598KH01_FHD=y/d' "$DEFCONFIG"
 sed -i '/^CONFIG_PANEL_S6E3FA3_AMS520MV01_FHD=y/d' "$DEFCONFIG"
 
+# Kconfig 必须 source 到 samsung/Kconfig，否则 FB_MSM_MDSS_SAMSUNG 是未知符号，
+# 写进 defconfig 也会被 kconfig 静默丢掉。
+KCONF="$K/drivers/video/fbdev/msm/Kconfig"
+if [ -f "$KCONF" ] && ! grep -q 'fbdev/msm/samsung/Kconfig' "$KCONF"; then
+  printf '\nsource "drivers/video/fbdev/msm/samsung/Kconfig"\n' >> "$KCONF"
+  echo "[panel-dts] 给 $KCONF 补上 samsung/Kconfig 的 source"
+fi
+
+# 双保险：把目录强制编进来（obj-y），不再依赖 CONFIG 变量。
+# 面板框架的 .c 内部有自己的 #ifdef 开关，无条件编进去是安全的。
+SMK="$K/drivers/video/fbdev/msm/samsung/Makefile"
+if [ -f "$SMK" ]; then
+  sed -i 's/^obj-\$(CONFIG_FB_MSM_MDSS_SAMSUNG)[[:space:]]*+= samsung\/.*$//' "$K/drivers/video/fbdev/msm/Makefile"
+  grep -q '^obj-y += samsung/' "$K/drivers/video/fbdev/msm/Makefile" || \
+    printf 'obj-y += samsung/\n' >> "$K/drivers/video/fbdev/msm/Makefile"
+  sed -i 's/^obj-\$(CONFIG_PANEL_S6E3FA3_AMS568HN31_FHD)[[:space:]]*+= S6E3FA3_AMS568HN31\/.*$/obj-y += S6E3FA3_AMS568HN31\//' "$SMK"
+  grep -q '^obj-y += S6E3FA3_AMS568HN31/' "$SMK" || \
+    printf 'obj-y += S6E3FA3_AMS568HN31/\n' >> "$SMK"
+  # 目录里其它面板（A9/C5 PRO/Elite/HX…）一律不编，省时间也避免重复符号
+  python3 - "$SMK" <<'PYEOF'
+import re, sys
+p = sys.argv[1]
+out = []
+for ln in open(p):
+    m = re.match(r'obj-\$\(CONFIG_PANEL_[A-Z0-9_]+\)\s*\+=\s*(\S+)/', ln)
+    if m and 'S6E3FA3_AMS568HN31' not in m.group(1):
+        out.append('# ' + ln)
+    else:
+        out.append(ln)
+open(p, 'w').write(''.join(out))
+PYEOF
+  echo "[panel-dts] Makefile 已强制: $(grep -c '^obj-y' "$SMK") 条 obj-y"
+fi
+
 echo "[panel-dts] 完成："
-grep -n 'PANEL_S6E3FA3\|FB_MSM_MDSS_SAMSUNG' "$DEFCONFIG" | sed 's/^/    /'
+grep -n 'PANEL_S6E3FA3\|FB_MSM_MDSS' "$DEFCONFIG" | sed 's/^/    /'
+echo "[panel-dts] samsung/ 是否会被编："
+grep -n 'samsung/' "$K/drivers/video/fbdev/msm/Makefile" | sed 's/^/    /'

@@ -109,7 +109,17 @@ jobs:
           MAKE="make O=out ARCH=arm64 HOSTCC=gcc HOSTLD=ld HOSTAR=ar \
             CC=$P/clang LD=$P/ld.lld AR=$P/llvm-ar NM=$P/llvm-nm OBJCOPY=$P/llvm-objcopy OBJDUMP=$P/llvm-objdump STRIP=$P/llvm-strip \
             CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
-          $MAKE "${{ inputs.defconfig || 'c7ltechn_defconfig' }}" 2>&1 | tail -20
+          $MAKE "${{ inputs.defconfig || 'c7ltechn_defconfig' }}" 2>&1 | tee defconfig.log | tail -20
+          echo "=== defconfig 自检 ==="
+          for sym in CONFIG_FB_MSM_MDSS CONFIG_FB_MSM_MDSS_SAMSUNG CONFIG_PANEL_S6E3FA3_AMS568HN31_FHD; do
+            if grep -q "^$sym=y" out/.config; then echo "  ok   $sym=y"
+            else echo "  MISS $sym（.config 里没有）"; fi
+          done
+          echo "--- defconfig 尾部 5 行（看有没有粘连）---"
+          tail -5 arch/arm64/configs/c7ltechn_defconfig
+          echo "--- samsung/ 进 Makefile 了吗 ---"
+          grep -n 'samsung/' drivers/video/fbdev/msm/Makefile || echo "  没有！"
+          grep -n 'samsung/Kconfig' drivers/video/fbdev/msm/Kconfig || echo "  Kconfig 没 source！"
           set -o pipefail
           $MAKE -j"$(nproc)" Image.gz-dtb 2>&1 | tee "$GITHUB_WORKSPACE/kbuild-full.log" | tail -40
           $MAKE -j"$(nproc)" qcom/msm8953-c7ltechn.dtb 2>&1 | tee -a "$GITHUB_WORKSPACE/kbuild-full.log" | tail -10
