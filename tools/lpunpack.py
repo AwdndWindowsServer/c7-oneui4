@@ -124,6 +124,7 @@ def parse_slot(fd, base, geo):
             "alignment_offset": u32(ent, 12),
             "size": u64(ent, 16),
             "name": ent[24:60].split(b"\0", 1)[0].decode("ascii", "replace"),
+            "raw_hex": ent.hex(),
         })
 
     return {"base": base, "partitions": partitions, "extents": extents,
@@ -167,6 +168,10 @@ def main():
                     help="byte offset of the LP geometry (auto-detected if omitted)")
     ap.add_argument("--shift", type=lambda v: int(v, 0), default=0,
                     help="bytes to add to every source offset (Samsung super prefix)")
+    ap.add_argument("--dump", action="store_true",
+                    help="print the raw block-device and extent tables, then stop")
+    ap.add_argument("--find-fs", metavar="PART",
+                    help="scan around PART's first extent for an ext4/erofs/f2fs magic")
     args = ap.parse_args()
 
     only = set(args.only.split(",")) if args.only else None
@@ -200,6 +205,53 @@ def main():
                 p["name"], size, size / 1024 ** 2, len(ext)))
         print("  total logical: %.2f GiB" % (total / 1024 ** 3))
         if args.list:
+            return
+
+        if args.dump:
+            for i, d in enumerate(meta["devices"]):
+                print("device[%d] size=%d name=%r" % (i, d["size"], d["name"]))
+                print("  raw:", d["raw_hex"])
+            print("extents:")
+            for i, e in enumerate(meta["extents"]):
+                print("  [%d] num_sectors=%d type=%d target_data=%d source=%d"
+                      % (i, e["num_sectors"], e["target_type"], e["target_data"], e["target_source"]))
+            return
+
+        if args.find_fs:
+            want = [x for x in meta["partitions"] if x["name"] == args.find_fs]
+            if not want:
+                raise SystemExit("no partition named %s" % args.find_fs)
+            part = want[0]
+            e = meta["extents"][part["first"]]
+            src = meta["devices"][e["target_source"]]
+            expect = args.shift + (src["first_logical_sector"] + e["target_data"]) * SECTOR
+            print("partition %s: expected data start = %d (0x%x), %d sectors"
+                  % (part["name"], expect, expect, e["num_sectors"]))
+            MAGICS = (("ext4", 1080, b"\x53\xef"),
+                      ("erofs", 1024, b"\xe0\xf5\xe1\xe2"),
+                      ("f2fs", 1024, b"\x10\x20\xf5\xf2"))
+            hits = []
+            lo = max(0, expect - (64 << 20))
+            hi = min(expect + (64 << 20), os.path.getsize(img))
+            with open(img, "rb") as fd:
+                cur = lo
+                while cur < hi:
+                    fd.seek(cur)
+                    chunk = fd.read(4096 * 512)
+                    if not chunk:
+                        break
+                    for name, rel, magic in MAGICS:
+                        pos = chunk.find(magic)
+                        while pos >= 0:
+                            base = cur + pos - rel
+                            if base >= 0 and base % 512 == 0:
+                                hits.append((name, base))
+                            pos = chunk.find(magic, pos + 1)
+                    cur += len(chunk)
+            for name, at in sorted(hits, key=lambda x: x[1])[:16]:
+                print("  %-6s candidate at %d (delta from expected = %+d)" % (name, at, at - expect))
+            if not hits:
+                print("  no ext4/erofs/f2fs magic within +/-64 MiB of the expected start")
             return
 
         os.makedirs(args.outdir, exist_ok=True)

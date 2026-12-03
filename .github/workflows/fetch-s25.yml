@@ -167,6 +167,18 @@ jobs:
           python3 tools/probe-img.py sys/system_a.img || true
           df -h /
 
+      - name: Diagnose LP geometry
+        if: inputs.depth != 'listing'
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          python3 tools/lpunpack.py "$RAW" sys --dump || true
+          echo "=== find-fs system_a (no shift) ==="
+          python3 tools/lpunpack.py "$RAW" sys --find-fs system_a || true
+          echo "=== find-fs system_a (shift 4096) ==="
+          python3 tools/lpunpack.py "$RAW" sys --shift 4096 --find-fs system_a || true
+          df -h /
+
       - name: Check filesystem magic (shift retry)
         if: inputs.depth != 'listing'
         run: |
