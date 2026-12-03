@@ -237,6 +237,9 @@ def main():
                     help="byte offset of the LP geometry (auto-detected if omitted)")
     ap.add_argument("--shift", type=lambda v: int(v, 0), default=0,
                     help="bytes to add to every source offset (Samsung super prefix)")
+    ap.add_argument("--fls", choices=("ignore", "add"), default="ignore",
+                    help="whether first_logical_sector is added to extent offsets "
+                         "(Samsung images put target_data straight at target_data*512)")
     ap.add_argument("--dump", action="store_true",
                     help="print the raw block-device and extent tables, then stop")
     ap.add_argument("--explain", action="store_true",
@@ -335,7 +338,10 @@ def main():
                     src = e["target_source"]
                     if src >= len(meta["devices"]):
                         raise SystemExit("extent references unknown device %d" % src)
-                    off = args.shift + (meta["devices"][src]["first_logical_sector"] + e["target_data"]) * SECTOR
+                    base_sector = e["target_data"]
+                    if args.fls == "add":
+                        base_sector += meta["devices"][src]["first_logical_sector"]
+                    off = args.shift + base_sector * SECTOR
                     left = e["num_sectors"] * SECTOR
                     fd.seek(off)
                     while left:

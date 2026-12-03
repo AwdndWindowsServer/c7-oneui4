@@ -105,7 +105,7 @@ def metadata(part_name, fls, target_data, num_sectors, dev_name="super", style="
 
 
 def build(path, geo_off, meta_off, fls=2048, target_data=2048, num_sectors=1024, style="aosp"):
-    data_at = (fls + target_data) * SECTOR
+    data_at = target_data * SECTOR   # first_logical_sector is NOT added (S938Z)
     total = data_at + num_sectors * SECTOR + 64 * 1024
     with open(path, "wb") as f:
         f.truncate(total)

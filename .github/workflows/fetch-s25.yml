@@ -192,7 +192,6 @@ jobs:
         continue-on-error: true
         run: |
           set -uo pipefail
-          [ "${SYS_DIR:-none}" = "sys" ] || { echo "no mountable images"; exit 1; }
           mkdir -p mnt
           for part in system_a system_ext_a product_a vendor_a; do
             img="sys/$part.img"
