@@ -173,6 +173,13 @@ jobs:
         continue-on-error: true
         run: |
           set -uo pipefail
+          echo "=== geometry @4096 (64 B) ==="
+          dd if="$RAW" bs=1 skip=4096 count=64 2>/dev/null | xxd
+          echo "=== metadata @12288 (256 B) ==="
+          dd if="$RAW" bs=1 skip=12288 count=256 2>/dev/null | xxd
+          echo "=== metadata @8192 (128 B) ==="
+          dd if="$RAW" bs=1 skip=8192 count=128 2>/dev/null | xxd
+          python3 tools/lpunpack.py "$RAW" sys --explain --list || true
           python3 tools/lpunpack.py "$RAW" sys --dump || true
           for p in system_a vendor_a product_a; do
             echo "=== probe-part $p ==="

@@ -33,6 +33,12 @@ GEOMETRY_MAGIC = 0x616C4467
 HEADER_MAGIC = 0x414C5030
 GEOMETRY_SIZE = 4096
 SECTOR = 512
+EXPLAIN = False
+
+
+def reason(msg):
+    if EXPLAIN:
+        print("  [try] " + msg)
 
 
 def u16(buf, off):
@@ -91,7 +97,11 @@ def _parse_slot_layout(fd, base, geo, ts_off, desc_base):
         return None
     header_size = u32(hdr, 8)
     tables_size = u32(hdr, ts_off)
+    reason("base=%d header_size=%d tables_size(@%d)=%d sc=%d num=%d size=%d" % (
+        base, header_size, ts_off, tables_size,
+        u32(hdr, desc_base), u32(hdr, desc_base + 4), u32(hdr, desc_base + 8)))
     if tables_size == 0 or tables_size > (1 << 20):
+        reason("tables_size out of range")
         return None
     tables_off = base + header_size
 
@@ -102,6 +112,7 @@ def _parse_slot_layout(fd, base, geo, ts_off, desc_base):
     fd.seek(tables_off)
     tables = fd.read(tables_size)
     if len(tables) != tables_size:
+        reason("short read of tables")
         return None
 
     def table(i):
@@ -113,6 +124,7 @@ def _parse_slot_layout(fd, base, geo, ts_off, desc_base):
         for rel in (off - header_size, off - tables_off):
             if 0 <= rel and rel + num * size <= len(tables):
                 return tables[rel:rel + num * size], num, size
+        reason("table %d unusable (off=%d num=%d size=%d tables=%d)" % (i, off, num, size, len(tables)))
         return None, 0, 0
 
     p_tbl, p_num, p_size = table(0)
@@ -120,6 +132,7 @@ def _parse_slot_layout(fd, base, geo, ts_off, desc_base):
     _g_tbl, g_num, g_size = table(2)
     b_tbl, b_num, b_size = table(3)
     if p_tbl is None or e_tbl is None or b_tbl is None:
+        reason("a required table is unusable")
         return None
 
     partitions = []
@@ -209,9 +222,13 @@ def main():
                     help="bytes to add to every source offset (Samsung super prefix)")
     ap.add_argument("--dump", action="store_true",
                     help="print the raw block-device and extent tables, then stop")
+    ap.add_argument("--explain", action="store_true",
+                    help="print why each candidate metadata layout was rejected")
     ap.add_argument("--probe-part", metavar="PART",
                     help="hexdump the first extent at several candidate offsets")
     args = ap.parse_args()
+    global EXPLAIN
+    EXPLAIN = bool(getattr(args, "explain", False))
 
     only = set(args.only.split(",")) if args.only else None
     with open(args.super_img, "rb") as fd:
