@@ -42,8 +42,8 @@ def u64(buf, off):
     return struct.unpack_from("<Q", buf, off)[0]
 
 
-def read_geometry(fd):
-    fd.seek(0)
+def read_geometry(fd, offset=0):
+    fd.seek(offset)
     geo = fd.read(GEOMETRY_SIZE)
     if len(geo) < 52:
         raise SystemExit("file too small for LP geometry")
@@ -58,11 +58,11 @@ def read_geometry(fd):
     }
 
 
-def read_metadata(fd, geo):
+def read_metadata(fd, geo, offset=0):
     slot_size = geo["metadata_max_size"]
     last_err = None
     for slot in range(max(1, geo["metadata_slot_count"])):
-        base = GEOMETRY_SIZE + slot * slot_size
+        base = (offset if offset else GEOMETRY_SIZE) + slot * slot_size
         fd.seek(base)
         hdr = fd.read(256)
         if len(hdr) < 128:
@@ -138,12 +138,26 @@ def main():
     ap.add_argument("outdir")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--only", help="comma separated partition names")
+    ap.add_argument("--offset", type=lambda v: int(v, 0), default=None,
+                    help="byte offset of the LP geometry (auto-detected if omitted)")
     args = ap.parse_args()
 
     only = set(args.only.split(",")) if args.only else None
     with open(args.super_img, "rb") as fd:
-        geo = read_geometry(fd)
-        meta = read_metadata(fd, geo)
+        if args.offset is not None:
+            geo = read_geometry(fd, args.offset)
+        else:
+            geo = None
+            for cand in (0, GEOMETRY_SIZE, 2 * GEOMETRY_SIZE, 1024 * 1024):
+                try:
+                    geo = read_geometry(fd, cand)
+                except SystemExit:
+                    continue
+                print("LP geometry found at offset %d" % cand)
+                break
+            if geo is None:
+                raise SystemExit("no LP geometry at offset 0/4096/8192/1MiB")
+        meta = read_metadata(fd, geo, args.offset or 0)
 
         print("LP geometry: max_size=%d slots=%d block=%d" % (
             geo["metadata_max_size"], geo["metadata_slot_count"], geo["logical_block_size"]))

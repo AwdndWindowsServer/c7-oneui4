@@ -3,13 +3,14 @@ name: fetch-s25
 # Pull a Samsung firmware bundle straight from the official FUS servers and dig
 # down to the Android system partition, so we can lift Samsung's app icons.
 #
-# Chain: FUS -> <bundle>.zip -> AP_*.tar.md5 -> super.img -> lpunpack -> system.img
+# Chain: FUS -> <bundle>.zip -> AP_*.tar.md5 -> super.img.lz4 -> super.img
+#        -> (sparse?) -> raw -> lpunpack -> system.img
 #
 # Typical use:
 #   inputs.version = S938ZSCU1AYC1/S938ZQBM1AYC1/S938ZSCU1AYC1/S938ZSCU1AYC1
 #   inputs.depth   = listing    (stop after listing the tar)
-#                    super      (extract super.img and dump its LP table)
-#                    system     (also unpack system.img and list priv-app)
+#                    super      (extract super.img, dump LP table, unpack)
+#                    system     (also mount system.img and list priv-app)
 
 on:
   workflow_dispatch:
@@ -63,7 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq lz4 zip unzip android-sdk-libsparse-utils
+          sudo apt-get install -y -qq lz4 zip unzip xxd android-sdk-libsparse-utils
           curl -fsSL --retry 5 -o sam.zip \
             https://github.com/topjohnwu/samloader-rs/releases/download/2.2.0/samloader-v2.2.0-linux-x86_64.zip
           unzip -o -q sam.zip -d sam
@@ -106,34 +107,54 @@ jobs:
           tar -tvf "fw/ap/$AP" > /tmp/ap-list.txt 2>&1 || true
           head -40 /tmp/ap-list.txt
           echo "--- entries: $(wc -l < /tmp/ap-list.txt)"
-          grep -iE 'super|system|product|vendor|odm' /tmp/ap-list.txt | head -20
 
       - name: Extract super.img
         if: inputs.depth != 'listing'
-        continue-on-error: true
         run: |
           set -euo pipefail
           MK=$(tar -tf "fw/ap/$AP" | grep -iE 'super\.[a-z0-9.]*' | head -1)
           echo "member=$MK"
           [ -n "$MK" ] || { echo "::error::no super member"; exit 1; }
+          echo "used_size=$(tar -xOf "fw/ap/$AP" meta-data/super_used_size.txt 2>/dev/null | head -c 32 || echo '?')"
           tar -xf "fw/ap/$AP" -C fw "$MK"
+          rm -f "fw/ap/$AP"
           IMG="$PWD/fw/$MK"
-          case "$IMG" in *.lz4) lz4 -d "$IMG" "${IMG%.lz4}"; IMG="${IMG%.lz4}";; esac
+          if [ "${IMG##*.}" = "lz4" ]; then
+            lz4 -d "$IMG" "${IMG%.lz4}"
+            rm -f "$IMG"
+            IMG="${IMG%.lz4}"
+          fi
           echo "IMG=$IMG" >> "$GITHUB_ENV"
           ls -la fw
+          df -h /
+
+      - name: Probe super header
+        if: inputs.depth != 'listing'
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          echo "== $IMG  $(stat -c%s "$IMG") bytes"
+          file "$IMG" || true
+          xxd -l 64 "$IMG" || head -c 64 "$IMG" | od -An -tx1
+          python3 tools/probe-img.py "$IMG"
           df -h /
 
       - name: Dump LP table (and unpack)
         if: inputs.depth != 'listing'
         continue-on-error: true
         run: |
-          set -euo pipefail
+          set -uo pipefail
           img="$IMG"
-          if [ "$(head -c4 "$img" | od -An -tx1 | tr -d ' \n')" = "3aff26ed" ]; then
-            echo "sparse image -> simg2img"
+          magic() { head -c4 "$1" | od -An -tx1 | tr -d ' \n'; }
+          echo "magic=$(magic "$img")"
+          if [ "$(magic "$img")" = "3aff26ed" ]; then
+            echo "sparse -> simg2img"
             simg2img "$img" "${img%.img}.raw.img"
+            echo "raw size: $(stat -c%s "${img%.img}.raw.img")"
+            rm -f "$img"
             img="${img%.img}.raw.img"
           fi
+          xxd -l 32 "$img" || true
           python3 tools/lpunpack.py "$img" sys --list
           python3 tools/lpunpack.py "$img" sys
           ls -la sys
@@ -143,17 +164,16 @@ jobs:
         if: inputs.depth == 'system'
         continue-on-error: true
         run: |
-          set -euo pipefail
-          S=sys/system.img
-          [ -f "$S" ] || S=$(find sys -name 'system*.img' | head -1)
-          echo "system image: $S"
+          set -uo pipefail
+          S=$(find sys -maxdepth 1 -name 'system*.img' | head -1)
+          echo "system image: $S  $(stat -c%s "$S" 2>/dev/null)"
           mkdir -p mnt
           sudo mount -o loop,ro "$S" mnt || sudo mount -t erofs -o loop,ro "$S" mnt
           sudo ls mnt | head -40
-          sudo ls mnt/priv-app | wc -l
-          sudo ls mnt/priv-app | head -40 > /tmp/privapp.txt
-          sudo du -sh mnt/priv-app mnt/app 2>/dev/null || true
-          sudo find mnt -maxdepth 1 -name 'fonts' -exec du -sh {} \;
+          echo "--- priv-app count: $(sudo ls mnt/priv-app 2>/dev/null | wc -l)"
+          sudo ls mnt/priv-app > /tmp/privapp.txt 2>/dev/null || true
+          head -40 /tmp/privapp.txt
+          sudo du -sh mnt/priv-app mnt/app mnt/fonts 2>/dev/null || true
           sudo umount mnt
 
       - name: Summary
@@ -162,9 +182,8 @@ jobs:
             echo "## fetch-s25 (${{ inputs.depth }})"
             echo
             echo '```'
-            head -30 /tmp/zip-list.txt 2>/dev/null || true
             echo '--- ap tar ---'
-            head -30 /tmp/ap-list.txt 2>/dev/null || true
+            head -40 /tmp/ap-list.txt 2>/dev/null || true
             echo '--- on disk ---'
             find fw sys -maxdepth 2 -type f -printf '%12s  %p\n' 2>/dev/null | sort -rn | head -20
             df -h / | tail -1
