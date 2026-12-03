@@ -83,7 +83,7 @@ def find_geometry(fd, forced=None):
     return None
 
 
-def _parse_slot_layout(fd, base, geo, ts_off, desc_base):
+def _parse_slot_layout(fd, base, geo, ts_off, desc_base, rel_mode="tables"):
     """Parse one metadata slot using an explicit field layout.
 
     header layout differs between liblp revisions in the wild: the tables_size
@@ -119,9 +119,15 @@ def _parse_slot_layout(fd, base, geo, ts_off, desc_base):
         off, num, size = desc(i)
         if size == 0 or num > 64:
             return None, 0, 0
-        # descriptor offsets are relative to the metadata header in AOSP, but
-        # some vendor images store absolute file offsets
-        for rel in (off - header_size, off - tables_off):
+        # descriptor offsets are relative to the tables blob (this Samsung
+        # image), to the metadata header (AOSP), or absolute (some vendors)
+        if rel_mode == "tables":
+            cand = [off]
+        elif rel_mode == "meta":
+            cand = [off - header_size]
+        else:
+            cand = [off - tables_off]
+        for rel in cand:
             if 0 <= rel and rel + num * size <= len(tables):
                 return tables[rel:rel + num * size], num, size
         reason("table %d unusable (off=%d num=%d size=%d tables=%d)" % (i, off, num, size, len(tables)))
@@ -175,10 +181,21 @@ def _parse_slot_layout(fd, base, geo, ts_off, desc_base):
             "devices": devices, "groups": g_num}
 
 
+LAYOUTS = (
+    (44, 80, "tables"),   # S938Z: header_size 256, descriptors @80, offsets from tables
+    (12, 20, "meta"),     # AOSP:  tables_size @12, descriptors @20, offsets from metadata
+    (44, 80, "meta"),
+    (44, 80, "abs"),
+    (12, 20, "abs"),
+    (12, 20, "tables"),
+)
+
+
 def parse_slot(fd, base, geo):
-    for ts_off, desc_base in ((44, 80), (12, 20)):
-        meta = _parse_slot_layout(fd, base, geo, ts_off, desc_base)
+    for ts_off, desc_base, rel_mode in LAYOUTS:
+        meta = _parse_slot_layout(fd, base, geo, ts_off, desc_base, rel_mode)
         if meta:
+            reason("layout ok: tables_size@%d descriptors@%d offsets=%s" % (ts_off, desc_base, rel_mode))
             return meta
     return None
 

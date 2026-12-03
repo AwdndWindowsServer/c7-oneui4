@@ -40,7 +40,7 @@ def geometry(meta_max=65536, slots=3, lb=4096):
     return bytes(g)
 
 
-def metadata(part_name, fls, target_data, num_sectors, dev_name="super"):
+def metadata(part_name, fls, target_data, num_sectors, dev_name="super", style="aosp"):
     p_size, e_size, g_size, b_size = 52, 24, 48, 64
     part_tbl = bytearray(p_size)
     part_tbl[:len(part_name)] = part_name.encode()
@@ -68,18 +68,35 @@ def metadata(part_name, fls, target_data, num_sectors, dev_name="super"):
 
     tables = bytes(part_tbl) + bytes(ext_tbl) + bytes(grp_tbl) + bytes(dev_tbl)
 
+    if style == "real":
+        # what the S938Z image actually looks like: header_size 256, tables_size
+        # at 44, descriptors at 80, descriptor offsets relative to the tables
+        hs = 256
+        header = bytearray(hs)
+        struct.pack_into("<I", header, 0, LP_METADATA_MAGIC)
+        struct.pack_into("<H", header, 4, 10)
+        struct.pack_into("<H", header, 6, 2)
+        struct.pack_into("<I", header, 8, hs)
+        struct.pack_into("<I", header, 44, len(tables))
+        off = 0
+        for i, (num, size) in enumerate(((1, p_size), (1, e_size), (1, g_size), (1, b_size))):
+            base = 80 + i * 12
+            struct.pack_into("<I", header, base, off)
+            struct.pack_into("<I", header, base + 4, num)
+            struct.pack_into("<I", header, base + 8, size)
+            off += num * size
+        return bytes(header) + tables
+
     header = bytearray(80 + 4 * 12)
     struct.pack_into("<I", header, 0, LP_METADATA_MAGIC)
     struct.pack_into("<H", header, 4, 10)         # major
     struct.pack_into("<H", header, 6, 0)          # minor
-    struct.pack_into("<I", header, 8, 80)         # header_size
+    struct.pack_into("<I", header, 8, 128)        # header + 4 descriptors
     struct.pack_into("<I", header, 12, len(tables))
-    struct.pack_into("<I", header, 44, len(tables))   # layout used by Samsung images
-    struct.pack_into("<I", header, 8, 128)           # header + 4 descriptors
-    # descriptor i sits at 80 + i*12: (offset, num_entries, entry_size)
-    off = 80 + 4 * 12
+    # AOSP puts the four descriptors right after tables_size, at offset 20
+    off = 128
     for i, (num, size) in enumerate(((1, p_size), (1, e_size), (1, g_size), (1, b_size))):
-        base = 80 + i * 12
+        base = 20 + i * 12
         struct.pack_into("<I", header, base, off)
         struct.pack_into("<I", header, base + 4, num)
         struct.pack_into("<I", header, base + 8, size)
@@ -87,7 +104,7 @@ def metadata(part_name, fls, target_data, num_sectors, dev_name="super"):
     return bytes(header) + tables
 
 
-def build(path, geo_off, meta_off, fls=2048, target_data=2048, num_sectors=1024):
+def build(path, geo_off, meta_off, fls=2048, target_data=2048, num_sectors=1024, style="aosp"):
     data_at = (fls + target_data) * SECTOR
     total = data_at + num_sectors * SECTOR + 64 * 1024
     with open(path, "wb") as f:
@@ -95,7 +112,7 @@ def build(path, geo_off, meta_off, fls=2048, target_data=2048, num_sectors=1024)
         f.seek(geo_off)
         f.write(geometry())
         f.seek(meta_off)
-        f.write(metadata("system_a", fls, target_data, num_sectors))
+        f.write(metadata("system_a", fls, target_data, num_sectors, style=style))
         f.seek(data_at)
         blk = bytearray(4096)
         struct.pack_into("<H", blk, 1080, EXT4_MAGIC)
@@ -109,11 +126,11 @@ def run(args, cwd=None):
                           capture_output=True, text=True, cwd=cwd)
 
 
-def check_case(name, geo_off, meta_off):
+def check_case(name, geo_off, meta_off, style="aosp"):
     tmp = tempfile.mkdtemp()
     img = os.path.join(tmp, "super.img")
     out = os.path.join(tmp, "out")
-    data_at = build(img, geo_off, meta_off)
+    data_at = build(img, geo_off, meta_off, style=style)
     here = os.path.dirname(os.path.abspath(__file__))
 
     r = run([img, out, "--offset", str(geo_off)], cwd=here)
@@ -152,6 +169,7 @@ def main():
     ok = True
     ok &= check_case("standard", 0, 4096)
     ok &= check_case("samsung", 4096, 12288)
+    ok &= check_case("real", 4096, 12288, style="real")
     print("ALL PASSED" if ok else "SOME CASES FAILED")
     return 0 if ok else 1
 
