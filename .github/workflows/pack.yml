@@ -64,8 +64,9 @@ jobs:
 
       - name: 清掉中间大文件（省磁盘）
         run: |
-          rm -f work/donor/x/system.new.dat work/donor/x/system.img \
-                work/donor/x/vendor.new.dat work/donor/x/vendor.img
+          # 这些文件是 sudo 建的，普通用户删不掉
+          sudo rm -f work/donor/x/system.new.dat work/donor/x/system.img \
+                     work/donor/x/vendor.new.dat work/donor/x/vendor.img || true
           df -h / | tail -1
 
       - name: 组装 boot.img
