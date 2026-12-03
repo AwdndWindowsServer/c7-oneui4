@@ -1,0 +1,136 @@
+name: fetch-s25
+
+# Pull a Samsung firmware bundle straight from the official FUS servers and report
+# what is inside, so we know the exact byte sizes before committing disk to it.
+#
+# Typical use:
+#   inputs.version = S938ZSCU1AYC1/S938ZQBM1AYC1/S938ZSCU1AYC1   (S25 Ultra, region SBM)
+#   inputs.mode    = listing   -> download the decrypted zip, print its entries
+#                    ap        -> additionally extract the AP tar and list its entries
+#
+# The bundle is ~10-12 GiB, so this job always frees the runner disk first.
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Model (e.g. SM-S938Z)"
+        required: true
+        default: "SM-S938Z"
+      region:
+        description: "CSC region (e.g. SBM)"
+        required: true
+        default: "SBM"
+      version:
+        description: "PDA/CSC/PDA firmware version"
+        required: true
+        default: "S938ZSCU1AYC1/S938ZQBM1AYC1/S938ZSCU1AYC1"
+      mode:
+        description: "listing | ap"
+        required: true
+        default: "listing"
+      threads:
+        description: "parallel download connections"
+        required: true
+        default: "8"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fetch-s25-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free disk space
+        run: |
+          set -x
+          sudo swapoff -a || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/powershell \
+                      /usr/share/swift /usr/local/.ghcup || true
+          sudo apt-get clean
+          df -h / /mnt || true
+
+      - name: Install samloader (prebuilt)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 -o sam.zip \
+            https://github.com/topjohnwu/samloader-rs/releases/download/2.2.0/samloader-v2.2.0-linux-x86_64.zip
+          unzip -o -q sam.zip -d sam
+          SAM=$(find sam -maxdepth 2 -type f -name 'samloader*' ! -name '*.zip' | head -1)
+          chmod +x "$SAM"
+          echo "SAM=$SAM" >> "$GITHUB_ENV"
+          "$SAM" --version
+
+      - name: Query available versions
+        continue-on-error: true
+        run: |
+          "$SAM" check-update -m "${{ inputs.model }}" -r "${{ inputs.region }}" -a 2>&1 | head -40
+
+      - name: Download firmware (decrypted zip kept)
+        run: |
+          set -o pipefail
+          mkdir -p fw
+          "$SAM" download \
+            -m "${{ inputs.model }}" \
+            -r "${{ inputs.region }}" \
+            -v "${{ inputs.version }}" \
+            -j "${{ inputs.threads }}" \
+            --no-extract \
+            -d fw 2>&1 | tail -60
+          ls -la fw
+
+      - name: List archive entries
+        run: |
+          set -euo pipefail
+          ZIP=$(find fw -maxdepth 2 -type f -name '*.zip' | head -1)
+          echo "zip: $ZIP ($(stat -c%s "$ZIP") bytes)"
+          unzip -l "$ZIP" | head -40
+          unzip -l "$ZIP" | tail -5
+
+      - name: Extract AP tar and list it
+        if: inputs.mode == 'ap'
+        run: |
+          set -euo pipefail
+          ZIP=$(find fw -maxdepth 2 -type f -name '*.zip' | head -1)
+          AP=$(unzip -l "$ZIP" | awk '{print $4}' | grep -i '^AP.*\.tar\.md5$' | head -1)
+          echo "AP entry: $AP"
+          [ -n "$AP" ] || { echo "no AP entry found"; exit 1; }
+          unzip -o "$ZIP" "$AP" -d fw/ap
+          ls -la fw/ap
+          tar -tvf "fw/ap/$AP" | tee /tmp/ap-list.txt | head -30
+          echo "--- total entries: $(wc -l < /tmp/ap-list.txt)"
+
+      - name: Summary
+        run: |
+          {
+            echo "## fetch-s25"
+            echo
+            echo "| item | value |"
+            echo "|---|---|"
+            echo "| model | \`${{ inputs.model }}\` |"
+            echo "| region | \`${{ inputs.region }}\` |"
+            echo "| version | \`${{ inputs.version }}\` |"
+            echo "| mode | \`${{ inputs.mode }}\` |"
+            echo
+            echo '```'
+            find fw -maxdepth 3 -type f -printf '%12s  %p\n' 2>/dev/null | sort -rn | head -20
+            df -h / | tail -1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload listing
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: s25-listing-${{ github.run_number }}
+          path: |
+            fw/*.txt
+            /tmp/ap-list.txt
+          if-no-files-found: ignore
+          retention-days: 14
