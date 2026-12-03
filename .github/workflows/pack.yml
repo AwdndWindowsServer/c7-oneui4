@@ -1,0 +1,104 @@
+name: pack-c7-oneui
+
+# 在 runner 上把 system.img / boot.img / 卡刷 zip 全部打出来，并且直接发 release。
+# 本机到 GitHub 的上传只有 ~300 KB/s，922 MB 的包本地传要 50 分钟，所以打包放 CI。
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run:
+        description: "kernel-c7-4.9 的 run id（留空=最近一次成功的）"
+        required: false
+        default: ""
+      tag:
+        description: "release tag"
+        required: false
+        default: "los19.1-oneui-test"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Free disk space
+        run: |
+          sudo swapoff -a || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/chromium /usr/share/swift || true
+          df -h / | tail -1
+
+      - uses: actions/checkout@v4
+
+      - name: 安装工具
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq brotli e2fsprogs rsync zip unzip curl python3 file
+          df -h / | tail -1
+
+      - name: 取内核产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RUN="${{ inputs.kernel_run }}"
+          if [ -z "$RUN" ]; then
+            RUN=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/kernel.yml/runs?per_page=1&status=success" --jq '.workflow_runs[0].id')
+          fi
+          echo "kernel run: $RUN"
+          NAME=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts" --jq '.artifacts[] | select(.name|startswith("kernel-c7-")) | .name' | head -1)
+          echo "artifact: $NAME"
+          mkdir -p work/c7-kernel
+          gh run download "$RUN" -n "$NAME" -D work/c7-kernel
+          ls -la work/c7-kernel
+          # 40-make-bootimg.sh 认 work/c7-kernel/kernel + msm8953-c7ltechn.dtb
+          ls work/c7-kernel/kernel work/c7-kernel/msm8953-c7ltechn.dtb
+
+      - name: 组装 system.img
+        run: |
+          sudo bash tools/pack-system.sh
+          df -h / | tail -1
+
+      - name: 清掉中间大文件（省磁盘）
+        run: |
+          rm -f work/donor/x/system.new.dat work/donor/x/system.img \
+                work/donor/x/vendor.new.dat work/donor/x/vendor.img
+          df -h / | tail -1
+
+      - name: 组装 boot.img
+        run: |
+          sudo bash port/40-make-bootimg.sh
+          ls -la work/build/boot.img
+
+      - name: 打 zip
+        run: |
+          sudo bash port/50-make-zip.sh
+          ls -la out/
+          sha256sum out/*.zip | tee out/SHA256SUMS
+
+      - name: 发 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          ZIP=$(ls out/*.zip | head -1)
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" -t "LineageOS 19.1 (Android 12) C7 移植测试包" \
+              -n "mido LineageOS 19.1 userspace + C7 4.9.337 内核（含 S6E3FA3 面板节点）。"
+          gh release upload "$TAG" "$ZIP" --clobber
+          gh release upload "$TAG" out/SHA256SUMS --clobber || true
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 失败时留日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pack-log-${{ github.run_number }}
+          path: |
+            work/build/*.log
+            out/*.log
+          if-no-files-found: ignore
