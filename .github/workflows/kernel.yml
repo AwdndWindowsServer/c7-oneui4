@@ -87,7 +87,9 @@ jobs:
           [ -f "$MK" ] && sed -i 's|^CFLAGS_abov_touchkey_16xx.o += .*|CFLAGS_abov_touchkey_16xx.o += $(call cc-option,-Wno-error=bool-compare) $(call cc-option,-Wno-error=maybe-uninitialized)|' "$MK" || true
           for s in $SETUP; do
             case "$s" in
-              panel) bash proj/tools/panel-framework-setup.sh "$GITHUB_WORKSPACE/kernel" ;;
+              panel)
+                bash proj/tools/panel-framework-setup.sh "$GITHUB_WORKSPACE/kernel"
+                bash proj/tools/panel-dts-setup.sh "$GITHUB_WORKSPACE/kernel" ;;
               touch) bash proj/tools/touch-mip4-setup.sh "$GITHUB_WORKSPACE/kernel" ;;
               battery) bash proj/tools/battery-sm5705-setup.sh "$GITHUB_WORKSPACE/kernel" ;;
               bhy) bash proj/tools/bhy-sensorhub-setup.sh "$GITHUB_WORKSPACE/kernel" ;;
