@@ -1,16 +1,18 @@
 name: fetch-s25
 
 # Pull a Samsung firmware bundle straight from the official FUS servers and dig
-# down to the Android system partition, so we can lift Samsung's app icons.
+# down to the Android system partition, so we can lift Samsung's app icons and
+# fonts.
 #
 # Chain: FUS -> <bundle>.zip -> AP_*.tar.md5 -> super.img.lz4 -> super.img
-#        -> (sparse?) -> raw -> lpunpack -> system.img
+#        -> simg2img -> lpunpack -> system_a.img ...
+#
+# Samsung's super.img has a 4096-byte prefix in front of the LP geometry, so the
+# sector offsets need the same shift; that is detected automatically.
 #
 # Typical use:
 #   inputs.version = S938ZSCU1AYC1/S938ZQBM1AYC1/S938ZSCU1AYC1/S938ZSCU1AYC1
-#   inputs.depth   = listing    (stop after listing the tar)
-#                    super      (extract super.img, dump LP table, unpack)
-#                    system     (also mount system.img and list priv-app)
+#   inputs.depth   = listing | super | system
 
 on:
   workflow_dispatch:
@@ -30,7 +32,7 @@ on:
       depth:
         description: "listing | super | system"
         required: true
-        default: "super"
+        default: "system"
       threads:
         description: "parallel download connections"
         required: true
@@ -141,7 +143,6 @@ jobs:
 
       - name: Dump LP table (and unpack)
         if: inputs.depth != 'listing'
-        continue-on-error: true
         run: |
           set -uo pipefail
           img="$IMG"
@@ -155,9 +156,35 @@ jobs:
             img="${img%.img}.raw.img"
           fi
           xxd -l 32 "$img" || true
-          python3 tools/lpunpack.py "$img" sys --list
+          echo "RAW=$img" >> "$GITHUB_ENV"
+          python3 tools/lpunpack.py "$img" sys --list || true
+          rm -rf sys
           python3 tools/lpunpack.py "$img" sys
           ls -la sys
+          echo "=== file(1) ==="
+          file sys/*.img | head -15 || true
+          echo "=== probe system_a ==="
+          python3 tools/probe-img.py sys/system_a.img || true
+          df -h /
+
+      - name: Check filesystem magic (shift retry)
+        if: inputs.depth != 'listing'
+        run: |
+          set -uo pipefail
+          if python3 tools/fscheck.py sys/system_a.img; then
+            echo "SYS_DIR=sys" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "!! no ext4/erofs magic at the standard offsets, retrying with --shift 4096"
+          rm -rf sys
+          python3 tools/lpunpack.py "$RAW" sys --shift 4096
+          ls -la sys | head
+          if python3 tools/fscheck.py sys/system_a.img; then
+            echo "SYS_DIR=sys" >> "$GITHUB_ENV"
+          else
+            echo "SYS_DIR=none" >> "$GITHUB_ENV"
+            echo "::warning::system_a has no ext4/erofs magic even after shift"
+          fi
           df -h /
 
       - name: Mount system and list priv-app
@@ -165,32 +192,34 @@ jobs:
         continue-on-error: true
         run: |
           set -uo pipefail
+          [ "${SYS_DIR:-none}" = "sys" ] || { echo "no mountable images"; exit 1; }
           mkdir -p mnt
           for part in system_a system_ext_a product_a vendor_a; do
             img="sys/$part.img"
             [ -f "$img" ] || { echo "skip $part (no image)"; continue; }
-            m="mnt/$part"
-            mkdir -p "$m"
-            if sudo mount -o loop,ro "$img" "$m" 2>/dev/null; then
+            m="mnt/$part"; mkdir -p "$m"
+            if sudo mount -o loop,ro "$img" "$m" 2>/tmp/mnt.$part.err; then
               echo "mounted $part ($(stat -c%s "$img") bytes)"
-            elif sudo mount -t erofs -o loop,ro "$img" "$m" 2>/dev/null; then
+            elif sudo mount -t erofs -o loop,ro "$img" "$m" 2>>/tmp/mnt.$part.err; then
               echo "mounted $part as erofs"
+            elif sudo mount -t ext4 -o loop,ro "$img" "$m" 2>>/tmp/mnt.$part.err; then
+              echo "mounted $part as ext4"
             else
-              echo "!! cannot mount $part"; continue
+              echo "!! cannot mount $part"; cat /tmp/mnt.$part.err || true; continue
             fi
-            sudo ls "$m" | head -30
+            sudo ls "$m" | head -25
             echo "--- $part/priv-app: $(sudo ls "$m/priv-app" 2>/dev/null | wc -l) entries"
             sudo ls "$m/priv-app" 2>/dev/null | sed "s|^|$part/priv-app/|" >> /tmp/privapp.txt
             echo "--- $part/app: $(sudo ls "$m/app" 2>/dev/null | wc -l) entries"
             sudo ls "$m/app" 2>/dev/null | sed "s|^|$part/app/|" >> /tmp/app.txt
-            sudo du -sh "$m/priv-app" "$m/app" "$m/fonts" 2>/dev/null
+            sudo du -sh "$m/priv-app" "$m/app" "$m/fonts" 2>/dev/null || true
             echo "--- $part apk count: $(sudo find "$m" -name '*.apk' 2>/dev/null | wc -l)"
           done
           echo "=== fonts ==="
-          sudo find mnt -maxdepth 3 -type d -name fonts -exec sh -c 'echo "-- $1"; ls "$1" | head -20' _ {} \;
+          sudo find mnt -maxdepth 3 -type d -name fonts -exec sh -c 'echo "-- $1"; ls "$1" | head -20' _ {} \; 2>/dev/null || true
           echo "=== apk sample ==="
           sudo find mnt -name '*.apk' 2>/dev/null | head -60
-          for m in mnt/*/; do sudo umount "$m" 2>/dev/null; done
+          for m in mnt/*/; do sudo umount "$m" 2>/dev/null || true; done
 
       - name: Summary
         run: |

@@ -120,8 +120,10 @@ def parse_slot(fd, base, geo):
         ent = b_tbl[i * b_size:(i + 1) * b_size]
         devices.append({
             "first_logical_sector": u64(ent, 0),
-            "size": u64(ent, 24),
-            "name": ent[32:68].split(b"\0", 1)[0].decode("ascii", "replace"),
+            "alignment": u32(ent, 8),
+            "alignment_offset": u32(ent, 12),
+            "size": u64(ent, 16),
+            "name": ent[24:60].split(b"\0", 1)[0].decode("ascii", "replace"),
         })
 
     return {"base": base, "partitions": partitions, "extents": extents,
@@ -163,6 +165,8 @@ def main():
     ap.add_argument("--only", help="comma separated partition names")
     ap.add_argument("--offset", type=lambda v: int(v, 0), default=None,
                     help="byte offset of the LP geometry (auto-detected if omitted)")
+    ap.add_argument("--shift", type=lambda v: int(v, 0), default=0,
+                    help="bytes to add to every source offset (Samsung super prefix)")
     args = ap.parse_args()
 
     only = set(args.only.split(",")) if args.only else None
@@ -212,7 +216,7 @@ def main():
                     src = e["target_source"]
                     if src >= len(meta["devices"]):
                         raise SystemExit("extent references unknown device %d" % src)
-                    off = (meta["devices"][src]["first_logical_sector"] + e["target_data"]) * SECTOR
+                    off = args.shift + (meta["devices"][src]["first_logical_sector"] + e["target_data"]) * SECTOR
                     left = e["num_sectors"] * SECTOR
                     fd.seek(off)
                     while left:
