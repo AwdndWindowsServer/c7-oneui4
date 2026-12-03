@@ -165,16 +165,32 @@ jobs:
         continue-on-error: true
         run: |
           set -uo pipefail
-          S=$(find sys -maxdepth 1 -name 'system*.img' | head -1)
-          echo "system image: $S  $(stat -c%s "$S" 2>/dev/null)"
           mkdir -p mnt
-          sudo mount -o loop,ro "$S" mnt || sudo mount -t erofs -o loop,ro "$S" mnt
-          sudo ls mnt | head -40
-          echo "--- priv-app count: $(sudo ls mnt/priv-app 2>/dev/null | wc -l)"
-          sudo ls mnt/priv-app > /tmp/privapp.txt 2>/dev/null || true
-          head -40 /tmp/privapp.txt
-          sudo du -sh mnt/priv-app mnt/app mnt/fonts 2>/dev/null || true
-          sudo umount mnt
+          for part in system_a system_ext_a product_a vendor_a; do
+            img="sys/$part.img"
+            [ -f "$img" ] || { echo "skip $part (no image)"; continue; }
+            m="mnt/$part"
+            mkdir -p "$m"
+            if sudo mount -o loop,ro "$img" "$m" 2>/dev/null; then
+              echo "mounted $part ($(stat -c%s "$img") bytes)"
+            elif sudo mount -t erofs -o loop,ro "$img" "$m" 2>/dev/null; then
+              echo "mounted $part as erofs"
+            else
+              echo "!! cannot mount $part"; continue
+            fi
+            sudo ls "$m" | head -30
+            echo "--- $part/priv-app: $(sudo ls "$m/priv-app" 2>/dev/null | wc -l) entries"
+            sudo ls "$m/priv-app" 2>/dev/null | sed "s|^|$part/priv-app/|" >> /tmp/privapp.txt
+            echo "--- $part/app: $(sudo ls "$m/app" 2>/dev/null | wc -l) entries"
+            sudo ls "$m/app" 2>/dev/null | sed "s|^|$part/app/|" >> /tmp/app.txt
+            sudo du -sh "$m/priv-app" "$m/app" "$m/fonts" 2>/dev/null
+            echo "--- $part apk count: $(sudo find "$m" -name '*.apk' 2>/dev/null | wc -l)"
+          done
+          echo "=== fonts ==="
+          sudo find mnt -maxdepth 3 -type d -name fonts -exec sh -c 'echo "-- $1"; ls "$1" | head -20' _ {} \;
+          echo "=== apk sample ==="
+          sudo find mnt -name '*.apk' 2>/dev/null | head -60
+          for m in mnt/*/; do sudo umount "$m" 2>/dev/null; done
 
       - name: Summary
         run: |
@@ -199,5 +215,6 @@ jobs:
             /tmp/ap-list.txt
             /tmp/zip-list.txt
             /tmp/privapp.txt
+            /tmp/app.txt
           if-no-files-found: ignore
           retention-days: 14
