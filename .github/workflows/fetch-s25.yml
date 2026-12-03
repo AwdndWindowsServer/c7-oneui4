@@ -239,6 +239,7 @@ jobs:
         continue-on-error: true
         run: |
           set +e -uo pipefail
+          shopt -s nullglob
           mkdir -p icons mnt
           for part in system_a product_a system_ext_a; do
             img="sys/$part.img"
@@ -247,46 +248,41 @@ jobs:
             sudo mount -o loop,ro "$img" "$m" 2>/dev/null || \
               sudo mount -t erofs -o loop,ro "$img" "$m" 2>/dev/null || true
           done
-          # app directory names that carry the icons we care about
-          want='SecSettings|SamsungDialer|MmsService|SamsungContacts|SamsungCamera|SamsungGallery|SecMyFiles|ThemeStore|ThemeCenter|TouchWizHome|SamsungWeather|SamsungVideoPlayer|SBMLineMusic|Bixby|SecSoundPicker|SoundPicker|SamsungNotes|SecCalculator|SBrowser|SecClock'
-          mapfile -t APKS < <(find mnt -maxdepth 5 -name '*.apk' 2>/dev/null | grep -Ei "$want" | sort -u | head -80)
-          echo "candidate apks: ${#APKS[@]}"
-          i=0
-          for apk in "${APKS[@]}"; do
-            i=$((i+1))
-            name=$(basename "$apk" .apk)
-            pkg=$(aapt dump badging "$apk" 2>/dev/null | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -1)
-            echo "== $name pkg=${pkg:-?}"
-            aapt dump badging "$apk" 2>/dev/null \
-              | grep -o "application-icon-[0-9]*: '[^']*'" \
-              | sed "s/.*: '//; s/'$//" | sort -u > "/tmp/ic.$i.txt" 2>/dev/null
-            k=0
-            while read -r entry; do
-              [ -n "$entry" ] || continue
-              k=$((k+1))
-              ext="${entry##*.}"
-              unzip -p "$apk" "$entry" > "icons/${name}__${k}.${ext}" 2>/dev/null
-            done < "/tmp/ic.$i.txt"
-            if ! ls icons/"${name}"__* >/dev/null 2>&1; then
-              entry=$(unzip -l "$apk" 2>/dev/null | awk '{print $4}' | grep -E 'res/(mipmap|drawable)[^ ]*\.png$' | sort | tail -1)
-              [ -n "$entry" ] && unzip -p "$apk" "$entry" > "icons/${name}__fallback.png" 2>/dev/null
-            fi
-            # also keep every xxxhdpi mipmap png, they are the launcher art
-            unzip -l "$apk" 2>/dev/null | awk '{print $4}' \
-              | grep -E 'res/mipmap-xxhdpi[^ ]*\.png$' | head -4 | while read -r e; do
-                  unzip -p "$apk" "$e" > "icons/${name}__xhdpi_$(basename "$e")" 2>/dev/null
+          apps="SecSettings SamsungDialer MmsService SamsungContacts SamsungCamera
+                SamsungGallery2018 SamsungGallery SecMyFiles2020 ThemeStore ThemeCenter
+                TouchWizHome_2017 SamsungWeather SamsungVideoPlayer SBMLineMusic
+                SecSoundPicker Bixby SamsungNotes SecCalculator SBrowser SecClockPackage
+                SamsungCalendarProvider SPlanner"
+          for nm in $apps; do
+            found=0
+            for apk in mnt/*/system/priv-app/"$nm"/*.apk mnt/*/system/app/"$nm"/*.apk \
+                       mnt/*/priv-app/"$nm"/*.apk mnt/*/app/"$nm"/*.apk; do
+              found=1
+              base=$(basename "$apk" .apk)
+              pkg=$(aapt dump badging "$apk" 2>/dev/null | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -1)
+              echo "== $base pkg=${pkg:-?} <- $apk"
+              k=0
+              while read -r entry; do
+                [ -n "$entry" ] || continue
+                k=$((k+1))
+                unzip -p "$apk" "$entry" > "icons/${base}__${k}.${entry##*.}" 2>/dev/null
+              done < <(aapt dump badging "$apk" 2>/dev/null \
+                       | grep -o "application-icon-[0-9]*: '[^']*'" \
+                       | sed "s/.*: '//; s/'$//" | sort -u)
+              if ! ls icons/"${base}"__* >/dev/null 2>&1; then
+                for e in $(unzip -l "$apk" 2>/dev/null | awk '{print $4}' \
+                           | grep -E 'res/(mipmap|drawable)[^ ]*\.png$' | sort -u | tail -6); do
+                  unzip -p "$apk" "$e" > "icons/${base}__png_$(basename "$e")" 2>/dev/null
                 done
+              fi
+            done
+            [ "$found" = 1 ] || echo "-- $nm: not found"
           done
-          echo "icons files: $(ls icons 2>/dev/null | wc -l)"
-          # SamsungOne / One UI fonts
+          echo "icons files: $(ls icons 2>/dev/null | wc -l)  $(du -sh icons 2>/dev/null)"
           mkdir -p fonts
-          for f in mnt/system_a/system/fonts/*; do
-            [ -f "$f" ] || continue
-            cp -n "$f" fonts/ 2>/dev/null
-          done
-          echo "fonts copied: $(ls fonts | wc -l)  $(du -sh fonts 2>/dev/null)"
-          ls -la icons | head -15
-          du -sh icons 2>/dev/null
+          cp -n mnt/system_a/system/fonts/* fonts/ 2>/dev/null
+          echo "fonts: $(ls fonts | wc -l) files"
+          ls icons | head -20
           tar czf icons.tar.gz icons fonts 2>/dev/null || true
           ls -la icons.tar.gz 2>/dev/null
           for m in mnt/*/; do sudo umount "$m" 2>/dev/null || true; done
