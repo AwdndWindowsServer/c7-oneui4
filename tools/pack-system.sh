@@ -70,6 +70,19 @@ for f in "$MNT/system/etc/fstab.qcom" "$MNT/vendor/etc/fstab.qcom" "$MNT/system/
   log "    $f 行数 $(wc -l < "$f.orig") -> $(wc -l < "$f")"
 done
 
+# 无屏幕时的救命通道：让 adbd 默认就在 USB 上起来、不用点授权
+BP="$MNT/system/build.prop"
+if [ -f "$BP" ] && ! grep -q '^# C7 debug$' "$BP"; then
+  cat >> "$BP" <<'EOF'
+
+# C7 debug
+persist.sys.usb.config=adb
+persist.adb.notify=0
+ro.adb.secure=0
+EOF
+  log "    build.prop 追加 adb 默认开启"
+fi
+
 if [ -f "$FONT_SRC" ] && [ -f "$MNT/system/fonts/Roboto-Regular.ttf" ]; then
   cp -f "$FONT_SRC" "$MNT/system/fonts/Roboto-Regular.ttf"
   log "    系统字体换成 $(basename "$FONT_SRC")"
