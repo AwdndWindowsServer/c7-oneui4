@@ -40,6 +40,12 @@ for p in system vendor; do
   log "    $p.img = $(stat -c%s "x/$p.img") B"
 done
 
+# donor boot.img 拆包：40-make-bootimg.sh 要 $WORK/donor/donor-boot/ramdisk.cpio
+if [ ! -s "$D/donor-boot/ramdisk.cpio" ]; then
+  log "    拆 donor boot.img → $D/donor-boot"
+  python3 "$TOOLS/bootimg.py" unpack "$D/x/boot.img" "$D/donor-boot" >/dev/null
+fi
+
 # ---------------------------------------------------------------- 2. 扩到 C7 分区大小
 SYS="$BUILD/system.img"
 log "[2/5] 还原到 $SYS（目标 $SYSTEM_IMG_SIZE B）"
