@@ -66,8 +66,13 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq lz4 zip unzip xxd android-sdk-libsparse-utils aapt || \
-            sudo apt-get install -y -qq lz4 zip unzip xxd android-sdk-libsparse-utils
+          sudo apt-get install -y -qq lz4 zip unzip xxd android-sdk-libsparse-utils \
+            librsvg2-bin imagemagick default-jre-headless aapt || \
+            sudo apt-get install -y -qq lz4 zip unzip xxd android-sdk-libsparse-utils \
+            librsvg2-bin imagemagick default-jre-headless
+          curl -fsSL --retry 3 -o /opt/apktool.jar \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
+          ls -la /opt/apktool.jar
           curl -fsSL --retry 5 -o sam.zip \
             https://github.com/topjohnwu/samloader-rs/releases/download/2.2.0/samloader-v2.2.0-linux-x86_64.zip
           unzip -o -q sam.zip -d sam
@@ -234,7 +239,7 @@ jobs:
           head -40 /tmp/app.txt || true
           for m in mnt/*/; do sudo umount "$m" 2>/dev/null || true; done
 
-      - name: Extract app icons and fonts
+      - name: Render One UI app icons
         if: inputs.depth == 'system'
         continue-on-error: true
         run: |
@@ -251,21 +256,18 @@ jobs:
           apps="SecSettings SamsungDialer MmsService SamsungContacts SamsungCamera
                 SamsungGallery2018 SecMyFiles2020 ThemeStore ThemeCenter
                 TouchWizHome_2017 SamsungWeather SamsungVideoPlayer SecSoundPicker
-                Bixby"
+                Bixby SamsungCalendarProvider"
           : > /tmp/app-list.txt
           for nm in $apps; do
-            for apk in mnt/*/system/priv-app/"$nm"/*.apk mnt/*/system/app/"$nm"/*.apk \
-                       mnt/*/priv-app/"$nm"/*.apk mnt/*/app/"$nm"/*.apk; do
+            for apk in mnt/*/system/priv-app/"$nm"/*.apk mnt/*/system/app/"$nm"/*.apk; do
               [ -f "$apk" ] && echo "$apk" >> /tmp/app-list.txt
             done
           done
           sort -u /tmp/app-list.txt -o /tmp/app-list.txt
-          echo "apks to inspect: $(wc -l < /tmp/app-list.txt)"
-          cat /tmp/app-list.txt
-          python3 tools/dump-icons.py --out icons --from-list /tmp/app-list.txt \
-            | tail -40
-          echo "icons total: $(find icons -type f 2>/dev/null | wc -l)  $(du -sh icons 2>/dev/null)"
-          find icons -type f -size +2k | head -20
+          echo "apks: $(wc -l < /tmp/app-list.txt)"; cat /tmp/app-list.txt
+          python3 tools/mkicons.py --apktool /opt/apktool.jar --out icons \
+            $(cat /tmp/app-list.txt) 2>&1 | tail -30
+          ls -la icons | head -20
           mkdir -p fonts
           cp -n mnt/system_a/system/fonts/* fonts/ 2>/dev/null
           echo "fonts: $(ls fonts | wc -l) files"
