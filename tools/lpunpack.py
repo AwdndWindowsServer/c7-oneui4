@@ -35,6 +35,10 @@ GEOMETRY_SIZE = 4096
 SECTOR = 512
 
 
+def u16(buf, off):
+    return struct.unpack_from("<H", buf, off)[0]
+
+
 def u32(buf, off):
     return struct.unpack_from("<I", buf, off)[0]
 
@@ -170,8 +174,8 @@ def main():
                     help="bytes to add to every source offset (Samsung super prefix)")
     ap.add_argument("--dump", action="store_true",
                     help="print the raw block-device and extent tables, then stop")
-    ap.add_argument("--find-fs", metavar="PART",
-                    help="scan around PART's first extent for an ext4/erofs/f2fs magic")
+    ap.add_argument("--probe-part", metavar="PART",
+                    help="hexdump the first extent at several candidate offsets")
     args = ap.parse_args()
 
     only = set(args.only.split(",")) if args.only else None
@@ -204,6 +208,50 @@ def main():
             print("  %-28s %12d bytes (%7.1f MiB) %d extent(s)" % (
                 p["name"], size, size / 1024 ** 2, len(ext)))
         print("  total logical: %.2f GiB" % (total / 1024 ** 3))
+        if args.list:
+            return
+
+        if args.dump:
+            for i, d in enumerate(meta["devices"]):
+                print("device[%d] size=%d name=%r" % (i, d["size"], d["name"]))
+                print("  raw:", d["raw_hex"])
+            print("extents:")
+            for i, e in enumerate(meta["extents"]):
+                print("  [%d] num_sectors=%d type=%d target_data=%d source=%d"
+                      % (i, e["num_sectors"], e["target_type"], e["target_data"], e["target_source"]))
+            return
+
+        if args.probe_part:
+            want = [x for x in meta["partitions"] if x["name"] == args.probe_part]
+            if not want:
+                raise SystemExit("no partition named %s" % args.probe_part)
+            part = want[0]
+            e = meta["extents"][part["first"]]
+            src = meta["devices"][e["target_source"]]
+            cands = [
+                ("target_data*512", e["target_data"] * SECTOR),
+                ("(fls+td)*512", (src["first_logical_sector"] + e["target_data"]) * SECTOR),
+                ("td*512 -4096", e["target_data"] * SECTOR - 4096),
+                ("td*512 +4096", e["target_data"] * SECTOR + 4096),
+            ]
+            with open(args.super_img, "rb") as fd:
+                print("partition %s: %d sectors, target_data=%d, first_logical_sector=%d"
+                      % (part["name"], e["num_sectors"], e["target_data"], src["first_logical_sector"]))
+                for label, at in cands:
+                    if at < 0:
+                        continue
+                    fd.seek(at)
+                    head = fd.read(4096)
+                    if len(head) < 2048:
+                        print("%-18s @%d  <EOF>" % (label, at))
+                        continue
+                    ext4 = u16(head, 1080)
+                    erofs = head[1024:1028].hex()
+                    f2fs = head[1024:1028].hex()
+                    print("%-18s @%-14d first16=%s ext4@1080=%04x bytes@1024=%s"
+                          % (label, at, head[:16].hex(), ext4, erofs))
+            return
+
         if args.list:
             return
 

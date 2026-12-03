@@ -173,30 +173,10 @@ jobs:
         run: |
           set -uo pipefail
           python3 tools/lpunpack.py "$RAW" sys --dump || true
-          echo "=== find-fs system_a (no shift) ==="
-          python3 tools/lpunpack.py "$RAW" sys --find-fs system_a || true
-          echo "=== find-fs system_a (shift 4096) ==="
-          python3 tools/lpunpack.py "$RAW" sys --shift 4096 --find-fs system_a || true
-          df -h /
-
-      - name: Check filesystem magic (shift retry)
-        if: inputs.depth != 'listing'
-        run: |
-          set -uo pipefail
-          if python3 tools/fscheck.py sys/system_a.img; then
-            echo "SYS_DIR=sys" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          echo "!! no ext4/erofs magic at the standard offsets, retrying with --shift 4096"
-          rm -rf sys
-          python3 tools/lpunpack.py "$RAW" sys --shift 4096
-          ls -la sys | head
-          if python3 tools/fscheck.py sys/system_a.img; then
-            echo "SYS_DIR=sys" >> "$GITHUB_ENV"
-          else
-            echo "SYS_DIR=none" >> "$GITHUB_ENV"
-            echo "::warning::system_a has no ext4/erofs magic even after shift"
-          fi
+          for p in system_a vendor_a product_a; do
+            echo "=== probe-part $p ==="
+            python3 tools/lpunpack.py "$RAW" sys --probe-part "$p" || true
+          done
           df -h /
 
       - name: Mount system and list priv-app
