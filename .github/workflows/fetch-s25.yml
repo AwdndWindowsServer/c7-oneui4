@@ -1,14 +1,15 @@
 name: fetch-s25
 
-# Pull a Samsung firmware bundle straight from the official FUS servers and report
-# what is inside, so we know the exact byte sizes before committing disk to it.
+# Pull a Samsung firmware bundle straight from the official FUS servers.
+#
+# samloader 2.2.0 (the released binary) always decrypts and extracts in one pass,
+# so the runner ends up with the raw images (super.img / boot.img / modem ...)
+# rather than the original .tar.md5 files.
 #
 # Typical use:
-#   inputs.version = S938ZSCU1AYC1/S938ZQBM1AYC1/S938ZSCU1AYC1   (S25 Ultra, region SBM)
-#   inputs.mode    = listing   -> download the decrypted zip, print its entries
-#                    ap        -> additionally extract the AP tar and list its entries
-#
-# The bundle is ~10-12 GiB, so this job always frees the runner disk first.
+#   inputs.version = S938ZSCU1AYC1/S938ZQBM1AYC1/S938ZSCU1AYC1/S938ZSCU1AYC1
+#   inputs.mode    = listing  -> download + extract, print what landed on disk
+#                    sysonly  -> same, plus try lpunpack on super.img
 
 on:
   workflow_dispatch:
@@ -22,11 +23,11 @@ on:
         required: true
         default: "SBM"
       version:
-        description: "PDA/CSC/PDA firmware version"
+        description: "PDA/CSC/CP/PDA firmware version"
         required: true
-        default: "S938ZSCU1AYC1/S938ZQBM1AYC1/S938ZSCU1AYC1"
+        default: "S938ZSCU1AYC1/S938ZQBM1AYC1/S938ZSCU1AYC1/S938ZSCU1AYC1"
       mode:
-        description: "listing | ap"
+        description: "listing | sysonly"
         required: true
         default: "listing"
       threads:
@@ -54,7 +55,7 @@ jobs:
                       /opt/hostedtoolcache/CodeQL /usr/local/share/powershell \
                       /usr/share/swift /usr/local/.ghcup || true
           sudo apt-get clean
-          df -h / /mnt || true
+          df -h /
 
       - name: Install samloader (prebuilt)
         run: |
@@ -66,45 +67,39 @@ jobs:
           chmod +x "$SAM"
           echo "SAM=$SAM" >> "$GITHUB_ENV"
           "$SAM" --version
+          "$SAM" download --help
 
       - name: Query available versions
         continue-on-error: true
         run: |
-          "$SAM" check-update -m "${{ inputs.model }}" -r "${{ inputs.region }}" -a 2>&1 | head -40
+          "$SAM" check-update -m "${{ inputs.model }}" -r "${{ inputs.region }}" -a 2>&1 | head -30
 
-      - name: Download firmware (decrypted zip kept)
+      - name: Download and extract firmware
         run: |
           set -o pipefail
           mkdir -p fw
           "$SAM" download \
-            -m "${{ inputs.model }}" \
-            -r "${{ inputs.region }}" \
-            -v "${{ inputs.version }}" \
-            -j "${{ inputs.threads }}" \
-            --no-extract \
-            -d fw 2>&1 | tail -60
-          ls -la fw
+            --model "${{ inputs.model }}" \
+            --region "${{ inputs.region }}" \
+            --version "${{ inputs.version }}" \
+            --threads "${{ inputs.threads }}" \
+            --out-dir fw
+          echo "--- downloaded:"
+          du -sh fw
+          find fw -maxdepth 3 -type f -printf '%12s  %p\n' | sort -rn | head -30
 
-      - name: List archive entries
+      - name: Try lpunpack on super.img
+        if: inputs.mode == 'sysonly'
         run: |
           set -euo pipefail
-          ZIP=$(find fw -maxdepth 2 -type f -name '*.zip' | head -1)
-          echo "zip: $ZIP ($(stat -c%s "$ZIP") bytes)"
-          unzip -l "$ZIP" | head -40
-          unzip -l "$ZIP" | tail -5
-
-      - name: Extract AP tar and list it
-        if: inputs.mode == 'ap'
-        run: |
-          set -euo pipefail
-          ZIP=$(find fw -maxdepth 2 -type f -name '*.zip' | head -1)
-          AP=$(unzip -l "$ZIP" | awk '{print $4}' | grep -i '^AP.*\.tar\.md5$' | head -1)
-          echo "AP entry: $AP"
-          [ -n "$AP" ] || { echo "no AP entry found"; exit 1; }
-          unzip -o "$ZIP" "$AP" -d fw/ap
-          ls -la fw/ap
-          tar -tvf "fw/ap/$AP" | tee /tmp/ap-list.txt | head -30
-          echo "--- total entries: $(wc -l < /tmp/ap-list.txt)"
+          SUPER=$(find fw -type f -name 'super*.img' | head -1)
+          echo "super: $SUPER"
+          [ -n "$SUPER" ] || { echo "no super.img"; find fw -type f -name '*.img' | head; exit 1; }
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq android-sdk-libsparse-utils || true
+          which lpunpack || echo "lpunpack missing"
+          mkdir -p sys
+          (lpunpack "$SUPER" sys && ls -la sys) || echo "lpunpack failed"
 
       - name: Summary
         run: |
@@ -119,7 +114,7 @@ jobs:
             echo "| mode | \`${{ inputs.mode }}\` |"
             echo
             echo '```'
-            find fw -maxdepth 3 -type f -printf '%12s  %p\n' 2>/dev/null | sort -rn | head -20
+            find fw sys -maxdepth 3 -type f -printf '%12s  %p\n' 2>/dev/null | sort -rn | head -25
             df -h / | tail -1
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
