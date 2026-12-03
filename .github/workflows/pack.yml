@@ -77,6 +77,8 @@ jobs:
       - name: 打 zip
         run: |
           sudo bash port/50-make-zip.sh
+          # 产物是 sudo 生成的，交给 runner 用户，后面的 sha256/gh 才能读写
+          sudo chown -R "$(id -un):$(id -gn)" out work/build
           ls -la out/
           sha256sum out/*.zip | tee out/SHA256SUMS
 
