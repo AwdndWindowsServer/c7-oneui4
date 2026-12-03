@@ -1,15 +1,15 @@
 name: fetch-s25
 
-# Pull a Samsung firmware bundle straight from the official FUS servers.
+# Pull a Samsung firmware bundle straight from the official FUS servers and dig
+# down to the Android system partition, so we can lift Samsung's app icons.
 #
-# samloader 2.2.0 (the released binary) always decrypts and extracts in one pass,
-# so the runner ends up with the raw images (super.img / boot.img / modem ...)
-# rather than the original .tar.md5 files.
+# Chain: FUS -> <bundle>.zip -> AP_*.tar.md5 -> super.img -> lpunpack -> system.img
 #
 # Typical use:
 #   inputs.version = S938ZSCU1AYC1/S938ZQBM1AYC1/S938ZSCU1AYC1/S938ZSCU1AYC1
-#   inputs.mode    = listing  -> download + extract, print what landed on disk
-#                    sysonly  -> same, plus try lpunpack on super.img
+#   inputs.depth   = listing    (stop after listing the tar)
+#                    super      (extract super.img and dump its LP table)
+#                    system     (also unpack system.img and list priv-app)
 
 on:
   workflow_dispatch:
@@ -26,10 +26,10 @@ on:
         description: "PDA/CSC/CP/PDA firmware version"
         required: true
         default: "S938ZSCU1AYC1/S938ZQBM1AYC1/S938ZSCU1AYC1/S938ZSCU1AYC1"
-      mode:
-        description: "listing | sysonly"
+      depth:
+        description: "listing | super | system"
         required: true
-        default: "listing"
+        default: "super"
       threads:
         description: "parallel download connections"
         required: true
@@ -57,9 +57,13 @@ jobs:
           sudo apt-get clean
           df -h /
 
-      - name: Install samloader (prebuilt)
+      - uses: actions/checkout@v4
+
+      - name: Install tools
         run: |
           set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lz4 zip unzip android-sdk-libsparse-utils
           curl -fsSL --retry 5 -o sam.zip \
             https://github.com/topjohnwu/samloader-rs/releases/download/2.2.0/samloader-v2.2.0-linux-x86_64.zip
           unzip -o -q sam.zip -d sam
@@ -67,14 +71,8 @@ jobs:
           chmod +x "$SAM"
           echo "SAM=$SAM" >> "$GITHUB_ENV"
           "$SAM" --version
-          "$SAM" download --help
 
-      - name: Query available versions
-        continue-on-error: true
-        run: |
-          "$SAM" check-update -m "${{ inputs.model }}" -r "${{ inputs.region }}" -a 2>&1 | head -30
-
-      - name: Download and extract firmware
+      - name: Download firmware
         run: |
           set -o pipefail
           mkdir -p fw
@@ -84,48 +82,103 @@ jobs:
             --version "${{ inputs.version }}" \
             --threads "${{ inputs.threads }}" \
             --out-dir fw
-          echo "--- downloaded:"
+          ZIP=$(find fw -maxdepth 1 -name '*.zip' | head -1)
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+          ls -la fw
           du -sh fw
-          find fw -maxdepth 3 -type f -printf '%12s  %p\n' | sort -rn | head -30
+          df -h /
 
-      - name: Try lpunpack on super.img
-        if: inputs.mode == 'sysonly'
+      - name: List bundle and extract AP
         run: |
           set -euo pipefail
-          SUPER=$(find fw -type f -name 'super*.img' | head -1)
-          echo "super: $SUPER"
-          [ -n "$SUPER" ] || { echo "no super.img"; find fw -type f -name '*.img' | head; exit 1; }
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq android-sdk-libsparse-utils || true
-          which lpunpack || echo "lpunpack missing"
-          mkdir -p sys
-          (lpunpack "$SUPER" sys && ls -la sys) || echo "lpunpack failed"
+          unzip -l "$ZIP" > /tmp/zip-list.txt
+          head -20 /tmp/zip-list.txt
+          AP=$(awk '{print $4}' /tmp/zip-list.txt | grep -iE '^AP.*\.tar\.md5$' | head -1)
+          echo "AP=$AP" >> "$GITHUB_ENV"
+          [ -n "$AP" ] || { echo "::error::no AP entry in bundle"; exit 1; }
+          unzip -o "$ZIP" "$AP" -d fw/ap
+          rm -f "$ZIP"
+          ls -la fw fw/ap
+          df -h /
+
+      - name: List AP tar
+        run: |
+          tar -tvf "fw/ap/$AP" > /tmp/ap-list.txt 2>&1 || true
+          head -40 /tmp/ap-list.txt
+          echo "--- entries: $(wc -l < /tmp/ap-list.txt)"
+          grep -iE 'super|system|product|vendor|odm' /tmp/ap-list.txt | head -20
+
+      - name: Extract super.img
+        if: inputs.depth != 'listing'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          MK=$(tar -tf "fw/ap/$AP" | grep -iE 'super\.[a-z0-9.]*' | head -1)
+          echo "member=$MK"
+          [ -n "$MK" ] || { echo "::error::no super member"; exit 1; }
+          tar -xf "fw/ap/$AP" -C fw "$MK"
+          IMG="$PWD/fw/$MK"
+          case "$IMG" in *.lz4) lz4 -d "$IMG" "${IMG%.lz4}"; IMG="${IMG%.lz4}";; esac
+          echo "IMG=$IMG" >> "$GITHUB_ENV"
+          ls -la fw
+          df -h /
+
+      - name: Dump LP table (and unpack)
+        if: inputs.depth != 'listing'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          img="$IMG"
+          if [ "$(head -c4 "$img" | od -An -tx1 | tr -d ' \n')" = "3aff26ed" ]; then
+            echo "sparse image -> simg2img"
+            simg2img "$img" "${img%.img}.raw.img"
+            img="${img%.img}.raw.img"
+          fi
+          python3 tools/lpunpack.py "$img" sys --list
+          python3 tools/lpunpack.py "$img" sys
+          ls -la sys
+          df -h /
+
+      - name: Mount system and list priv-app
+        if: inputs.depth == 'system'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          S=sys/system.img
+          [ -f "$S" ] || S=$(find sys -name 'system*.img' | head -1)
+          echo "system image: $S"
+          mkdir -p mnt
+          sudo mount -o loop,ro "$S" mnt || sudo mount -t erofs -o loop,ro "$S" mnt
+          sudo ls mnt | head -40
+          sudo ls mnt/priv-app | wc -l
+          sudo ls mnt/priv-app | head -40 > /tmp/privapp.txt
+          sudo du -sh mnt/priv-app mnt/app 2>/dev/null || true
+          sudo find mnt -maxdepth 1 -name 'fonts' -exec du -sh {} \;
+          sudo umount mnt
 
       - name: Summary
         run: |
           {
-            echo "## fetch-s25"
-            echo
-            echo "| item | value |"
-            echo "|---|---|"
-            echo "| model | \`${{ inputs.model }}\` |"
-            echo "| region | \`${{ inputs.region }}\` |"
-            echo "| version | \`${{ inputs.version }}\` |"
-            echo "| mode | \`${{ inputs.mode }}\` |"
+            echo "## fetch-s25 (${{ inputs.depth }})"
             echo
             echo '```'
-            find fw sys -maxdepth 3 -type f -printf '%12s  %p\n' 2>/dev/null | sort -rn | head -25
+            head -30 /tmp/zip-list.txt 2>/dev/null || true
+            echo '--- ap tar ---'
+            head -30 /tmp/ap-list.txt 2>/dev/null || true
+            echo '--- on disk ---'
+            find fw sys -maxdepth 2 -type f -printf '%12s  %p\n' 2>/dev/null | sort -rn | head -20
             df -h / | tail -1
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload listing
+      - name: Upload listings
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: s25-listing-${{ github.run_number }}
           path: |
-            fw/*.txt
             /tmp/ap-list.txt
+            /tmp/zip-list.txt
+            /tmp/privapp.txt
           if-no-files-found: ignore
           retention-days: 14
