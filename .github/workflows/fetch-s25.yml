@@ -66,7 +66,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq lz4 zip unzip xxd android-sdk-libsparse-utils
+          sudo apt-get install -y -qq lz4 zip unzip xxd android-sdk-libsparse-utils aapt || \
+            sudo apt-get install -y -qq lz4 zip unzip xxd android-sdk-libsparse-utils
           curl -fsSL --retry 5 -o sam.zip \
             https://github.com/topjohnwu/samloader-rs/releases/download/2.2.0/samloader-v2.2.0-linux-x86_64.zip
           unzip -o -q sam.zip -d sam
@@ -193,31 +194,90 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p mnt
+          : > /tmp/privapp.txt; : > /tmp/app.txt
           for part in system_a system_ext_a product_a vendor_a; do
             img="sys/$part.img"
-            [ -f "$img" ] || { echo "skip $part (no image)"; continue; }
+            [ -s "$img" ] || { echo "skip $part (no image)"; continue; }
             m="mnt/$part"; mkdir -p "$m"
             if sudo mount -o loop,ro "$img" "$m" 2>/tmp/mnt.$part.err; then
               echo "mounted $part ($(stat -c%s "$img") bytes)"
             elif sudo mount -t erofs -o loop,ro "$img" "$m" 2>>/tmp/mnt.$part.err; then
               echo "mounted $part as erofs"
-            elif sudo mount -t ext4 -o loop,ro "$img" "$m" 2>>/tmp/mnt.$part.err; then
-              echo "mounted $part as ext4"
             else
               echo "!! cannot mount $part"; cat /tmp/mnt.$part.err || true; continue
             fi
-            sudo ls "$m" | head -25
-            echo "--- $part/priv-app: $(sudo ls "$m/priv-app" 2>/dev/null | wc -l) entries"
-            sudo ls "$m/priv-app" 2>/dev/null | sed "s|^|$part/priv-app/|" >> /tmp/privapp.txt
-            echo "--- $part/app: $(sudo ls "$m/app" 2>/dev/null | wc -l) entries"
-            sudo ls "$m/app" 2>/dev/null | sed "s|^|$part/app/|" >> /tmp/app.txt
-            sudo du -sh "$m/priv-app" "$m/app" "$m/fonts" 2>/dev/null || true
-            echo "--- $part apk count: $(sudo find "$m" -name '*.apk' 2>/dev/null | wc -l)"
+            sudo ls "$m" | head -30 || true
+            # system-as-root images keep the real content under /system
+            base=""
+            for cand in "$m/system" "$m"; do
+              if sudo test -d "$cand/priv-app" || sudo test -d "$cand/app"; then base="$cand"; break; fi
+            done
+            echo "--- $part app root: ${base:-<none>}"
+            if [ -n "$base" ]; then
+              for sub in priv-app app; do
+                n=$(sudo ls "$base/$sub" 2>/dev/null | wc -l)
+                echo "--- $part/$sub: $n entries"
+                sudo ls "$base/$sub" 2>/dev/null | sed "s|^|$part/$sub/|" >> /tmp/privapp.txt || true
+              done
+              sudo du -sh "$base/priv-app" "$base/app" "$base/fonts" 2>/dev/null || true
+              echo "--- $part apk count: $(sudo find "$base" -maxdepth 2 -name '*.apk' 2>/dev/null | wc -l)"
+              sudo find "$base" -maxdepth 2 -name '*.apk' 2>/dev/null >> /tmp/app.txt || true
+            fi
           done
           echo "=== fonts ==="
-          sudo find mnt -maxdepth 3 -type d -name fonts -exec sh -c 'echo "-- $1"; ls "$1" | head -20' _ {} \; 2>/dev/null || true
+          for m in mnt/*/; do
+            sudo find "$m" -maxdepth 4 -type d -name fonts 2>/dev/null | while read -r f; do
+              echo "-- $f"; sudo ls "$f" 2>/dev/null | head -20
+            done
+          done
           echo "=== apk sample ==="
-          sudo find mnt -name '*.apk' 2>/dev/null | head -60
+          head -40 /tmp/app.txt || true
+          for m in mnt/*/; do sudo umount "$m" 2>/dev/null || true; done
+
+      - name: Extract app icons
+        if: inputs.depth == 'system'
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mkdir -p icons mnt
+          # (re)mount the two partitions that carry apps
+          for part in system_a product_a system_ext_a; do
+            img="sys/$part.img"
+            [ -s "$img" ] || continue
+            m="mnt/$part"; mkdir -p "$m"
+            sudo mount -o loop,ro "$img" "$m" 2>/dev/null || \
+              sudo mount -t erofs -o loop,ro "$img" "$m" 2>/dev/null || continue
+          done
+          # launcher icon packs that matter for a One UI skin
+          want="SecSettings SecPhone SecMms SecContacts SamsungCamera SecGallery2019
+                SecGallery SecClockPackage SPlanner SecCalculator SBrowser MyFiles
+                SamsungNotes SamsungWeather ThemeStore OneUIHome TouchWizHome
+                SecSoundPicker SecGallery2020 SecMyFiles2019"
+          APKS=$(find mnt -maxdepth 4 -name '*.apk' 2>/dev/null | grep -Ei "$(echo $want | tr ' ' '|')" | head -60)
+          echo "candidate apks: $(echo "$APKS" | wc -l)"
+          i=0
+          for apk in $APKS; do
+            i=$((i+1))
+            name=$(basename "$apk" .apk)
+            pkg=$(aapt dump badging "$apk" 2>/dev/null | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -1)
+            echo "== $name pkg=${pkg:-?}"
+            aapt dump badging "$apk" 2>/dev/null | grep -o "application-icon-[0-9]*: '[^']*'" \
+              | sed "s/.*: '//; s/'$//" | sort -u > /tmp/ic.$i.txt || true
+            k=0
+            while read -r entry; do
+              k=$((k+1))
+              ext="${entry##*.}"
+              unzip -p "$apk" "$entry" > "icons/${name}__${k}.${ext}" 2>/dev/null || true
+            done < /tmp/ic.$i.txt
+            if ! ls icons/"${name}"__* >/dev/null 2>&1; then
+              # fall back to the biggest mipmap PNG inside the apk
+              entry=$(unzip -l "$apk" 2>/dev/null | awk '{print $4}' | grep -E 'res/mipmap.*\.png$' | head -1)
+              [ -n "$entry" ] && unzip -p "$apk" "$entry" > "icons/${name}__fallback.png" 2>/dev/null || true
+            fi
+          done
+          ls -la icons | head -20
+          du -sh icons || true
+          tar czf icons.tar.gz icons 2>/dev/null || true
           for m in mnt/*/; do sudo umount "$m" 2>/dev/null || true; done
 
       - name: Summary
@@ -243,6 +303,8 @@ jobs:
             /tmp/ap-list.txt
             /tmp/zip-list.txt
             /tmp/privapp.txt
+            /tmp/app.txt
+            icons.tar.gz
             /tmp/app.txt
           if-no-files-found: ignore
           retention-days: 14
