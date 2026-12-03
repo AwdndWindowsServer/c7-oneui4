@@ -52,12 +52,18 @@ def read_geometry(fd, offset):
     geo = fd.read(GEOMETRY_SIZE)
     if len(geo) < 52 or u32(geo, 0) != GEOMETRY_MAGIC:
         return None
+    cands = []
+    for mo, so, lo in ((12, 16, 20), (40, 44, 48)):
+        mmax, slots, lb = u32(geo, mo), u32(geo, so), u32(geo, lo)
+        score = (4096 <= mmax <= (1 << 24)) + (1 <= slots <= 8) + (lb in (512, 1024, 2048, 4096))
+        cands.append((score, mmax, slots, lb, (mo, so, lo)))
+    score, mmax, slots, lb, _ = max(cands)
     return {
         "offset": offset,
         "struct_size": u32(geo, 4),
-        "metadata_max_size": u32(geo, 40),
-        "metadata_slot_count": u32(geo, 44),
-        "logical_block_size": u32(geo, 48),
+        "metadata_max_size": mmax,
+        "metadata_slot_count": slots,
+        "logical_block_size": lb,
     }
 
 
@@ -71,19 +77,27 @@ def find_geometry(fd, forced=None):
     return None
 
 
-def parse_slot(fd, base, geo):
+def _parse_slot_layout(fd, base, geo, ts_off, desc_base):
+    """Parse one metadata slot using an explicit field layout.
+
+    header layout differs between liblp revisions in the wild: the tables_size
+    field sits at 12 in AOSP, while some Samsung images place the descriptors
+    further down (so 44 lines up). We try layouts and keep the one that agrees
+    with the data.
+    """
     fd.seek(base)
     hdr = fd.read(256)
     if len(hdr) < 128 or u32(hdr, 0) != HEADER_MAGIC:
         return None
     header_size = u32(hdr, 8)
-    tables_size = u32(hdr, 44)
+    tables_size = u32(hdr, ts_off)
+    if tables_size == 0 or tables_size > (1 << 20):
+        return None
     tables_off = base + header_size
 
     def desc(i):
-        return (tables_off + u32(hdr, 80 + i * 12),
-                u32(hdr, 84 + i * 12),
-                u32(hdr, 88 + i * 12))
+        b = desc_base + i * 12
+        return u32(hdr, b), u32(hdr, b + 4), u32(hdr, b + 8)
 
     fd.seek(tables_off)
     tables = fd.read(tables_size)
@@ -92,26 +106,37 @@ def parse_slot(fd, base, geo):
 
     def table(i):
         off, num, size = desc(i)
-        rel = off - tables_off
-        return tables[rel:rel + num * size], num, size
+        if size == 0 or num > 64:
+            return None, 0, 0
+        # descriptor offsets are relative to the metadata header in AOSP, but
+        # some vendor images store absolute file offsets
+        for rel in (off - header_size, off - tables_off):
+            if 0 <= rel and rel + num * size <= len(tables):
+                return tables[rel:rel + num * size], num, size
+        return None, 0, 0
 
     p_tbl, p_num, p_size = table(0)
     e_tbl, e_num, e_size = table(1)
-    _g_tbl, g_num, _g_size = table(2)
+    _g_tbl, g_num, g_size = table(2)
     b_tbl, b_num, b_size = table(3)
+    if p_tbl is None or e_tbl is None or b_tbl is None:
+        return None
 
     partitions = []
     for i in range(p_num):
         ent = p_tbl[i * p_size:(i + 1) * p_size]
-        partitions.append({
-            "name": ent[:36].split(b"\0", 1)[0].decode("ascii", "replace"),
-            "first": u32(ent, 40),
-            "count": u32(ent, 44),
-        })
+        if len(ent) < 52:
+            return None
+        name = ent[:36].split(b"\0", 1)[0]
+        if not name or any(c < 0x20 or c > 0x7E for c in name):
+            return None
+        partitions.append({"name": name.decode(), "first": u32(ent, 40), "count": u32(ent, 44)})
 
     extents = []
     for i in range(e_num):
         ent = e_tbl[i * e_size:(i + 1) * e_size]
+        if len(ent) < 24:
+            return None
         extents.append({
             "num_sectors": u64(ent, 0),
             "target_type": u32(ent, 8),
@@ -122,6 +147,8 @@ def parse_slot(fd, base, geo):
     devices = []
     for i in range(b_num):
         ent = b_tbl[i * b_size:(i + 1) * b_size]
+        if len(ent) < 64:
+            return None
         devices.append({
             "first_logical_sector": u64(ent, 0),
             "alignment": u32(ent, 8),
@@ -133,6 +160,14 @@ def parse_slot(fd, base, geo):
 
     return {"base": base, "partitions": partitions, "extents": extents,
             "devices": devices, "groups": g_num}
+
+
+def parse_slot(fd, base, geo):
+    for ts_off, desc_base in ((44, 80), (12, 20)):
+        meta = _parse_slot_layout(fd, base, geo, ts_off, desc_base)
+        if meta:
+            return meta
+    return None
 
 
 def find_metadata(fd, geo):
@@ -250,56 +285,6 @@ def main():
                     f2fs = head[1024:1028].hex()
                     print("%-18s @%-14d first16=%s ext4@1080=%04x bytes@1024=%s"
                           % (label, at, head[:16].hex(), ext4, erofs))
-            return
-
-        if args.list:
-            return
-
-        if args.dump:
-            for i, d in enumerate(meta["devices"]):
-                print("device[%d] size=%d name=%r" % (i, d["size"], d["name"]))
-                print("  raw:", d["raw_hex"])
-            print("extents:")
-            for i, e in enumerate(meta["extents"]):
-                print("  [%d] num_sectors=%d type=%d target_data=%d source=%d"
-                      % (i, e["num_sectors"], e["target_type"], e["target_data"], e["target_source"]))
-            return
-
-        if args.find_fs:
-            want = [x for x in meta["partitions"] if x["name"] == args.find_fs]
-            if not want:
-                raise SystemExit("no partition named %s" % args.find_fs)
-            part = want[0]
-            e = meta["extents"][part["first"]]
-            src = meta["devices"][e["target_source"]]
-            expect = args.shift + (src["first_logical_sector"] + e["target_data"]) * SECTOR
-            print("partition %s: expected data start = %d (0x%x), %d sectors"
-                  % (part["name"], expect, expect, e["num_sectors"]))
-            MAGICS = (("ext4", 1080, b"\x53\xef"),
-                      ("erofs", 1024, b"\xe0\xf5\xe1\xe2"),
-                      ("f2fs", 1024, b"\x10\x20\xf5\xf2"))
-            hits = []
-            lo = max(0, expect - (64 << 20))
-            hi = min(expect + (64 << 20), os.path.getsize(img))
-            with open(img, "rb") as fd:
-                cur = lo
-                while cur < hi:
-                    fd.seek(cur)
-                    chunk = fd.read(4096 * 512)
-                    if not chunk:
-                        break
-                    for name, rel, magic in MAGICS:
-                        pos = chunk.find(magic)
-                        while pos >= 0:
-                            base = cur + pos - rel
-                            if base >= 0 and base % 512 == 0:
-                                hits.append((name, base))
-                            pos = chunk.find(magic, pos + 1)
-                    cur += len(chunk)
-            for name, at in sorted(hits, key=lambda x: x[1])[:16]:
-                print("  %-6s candidate at %d (delta from expected = %+d)" % (name, at, at - expect))
-            if not hits:
-                print("  no ext4/erofs/f2fs magic within +/-64 MiB of the expected start")
             return
 
         os.makedirs(args.outdir, exist_ok=True)

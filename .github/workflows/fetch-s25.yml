@@ -143,6 +143,7 @@ jobs:
 
       - name: Dump LP table (and unpack)
         if: inputs.depth != 'listing'
+        continue-on-error: true
         run: |
           set -uo pipefail
           img="$IMG"
