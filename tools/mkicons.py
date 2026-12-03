@@ -46,13 +46,51 @@ def decode(apktool, apk, outdir):
     return True, ""
 
 
-def find_adaptive(root):
+def manifest_icon(decoded_root):
+    """android:icon / android:roundIcon from the decoded AndroidManifest.xml"""
+    mf = os.path.join(decoded_root, "AndroidManifest.xml")
+    if not os.path.exists(mf):
+        return []
+    try:
+        tree = ET.parse(mf)
+    except ET.ParseError:
+        return []
+    out = []
+    for el in tree.getroot():
+        if el.tag.split("}")[-1] != "application":
+            continue
+        for attr in ("icon", "roundIcon"):
+            ref = el.get(ANDROID + attr)
+            if ref:
+                out.append(ref)
+    return out
+
+
+def find_adaptive(root, decoded_root=None):
+    """locate the adaptive-icon xml, preferring whatever the manifest points at"""
+    refs = manifest_icon(decoded_root) if decoded_root else []
+    for ref in refs:
+        m = re.match(r"@(?:android:)?(drawable|mipmap)/(.+)", ref)
+        if not m:
+            continue
+        found = res_lookup(root, m.group(1), m.group(2))
+        if found and found.endswith(".xml"):
+            try:
+                if ET.parse(found).getroot().tag.endswith("adaptive-icon"):
+                    return [found]
+            except ET.ParseError:
+                pass
     cand = []
     for dirpath, _dirs, files in os.walk(root):
-        if "mipmap-anydpi" in dirpath and os.path.basename(dirpath).startswith("mipmap-anydpi"):
+        if os.path.basename(dirpath).startswith("mipmap-anydpi"):
             for f in files:
-                if f.startswith("ic_launcher") and f.endswith(".xml"):
-                    cand.append(os.path.join(dirpath, f))
+                if f.endswith(".xml"):
+                    full = os.path.join(dirpath, f)
+                    try:
+                        if ET.parse(full).getroot().tag.endswith("adaptive-icon"):
+                            cand.append(full)
+                    except ET.ParseError:
+                        pass
     return sorted(cand)
 
 
@@ -178,10 +216,21 @@ def to_png(src, dst, size):
     return r.returncode == 0
 
 
-def render_icon(root, color_map, workdir, out_png):
-    adaptive = find_adaptive(root)
+def render_icon(root, color_map, workdir, out_png, decoded_root=None):
+    refs = manifest_icon(decoded_root) if decoded_root else []
+    adaptive = find_adaptive(root, decoded_root)
     if not adaptive:
-        return "no adaptive icon"
+        # not an adaptive icon: the manifest may point straight at a bitmap
+        for ref in refs:
+            m = re.match(r"@(?:android:)?(drawable|mipmap)/(.+)", ref)
+            if not m:
+                continue
+            found = res_lookup(root, m.group(1), m.group(2))
+            if found and not found.endswith(".xml"):
+                if to_png(found, out_png, SIZE):
+                    return ""
+                return "direct render failed for " + found
+        return "no adaptive icon (manifest refs: %s)" % (",".join(refs) or "none")
     tree = ET.parse(adaptive[0])
     bg_el = fg_el = None
     for el in tree.getroot():
@@ -190,6 +239,10 @@ def render_icon(root, color_map, workdir, out_png):
             bg_el = el
         elif tag == "foreground":
             fg_el = el
+    if fg_el is None:
+        for el in tree.getroot():
+            if el.tag.split("}")[-1] in ("monochrome", "foreground"):
+                fg_el = el
     if fg_el is None:
         return "no foreground"
 
@@ -271,7 +324,10 @@ def main():
                 continue
             root = os.path.join(tmp, "d", "res")
             cmap = colors(os.path.join(tmp, "d", "res"))
-            msg = render_icon(root, cmap, tmp, os.path.join(args.out, name + ".png"))
+            refs = manifest_icon(os.path.join(tmp, "d"))
+            print("   manifest icon refs: %s" % (", ".join(refs) or "none"))
+            msg = render_icon(root, cmap, tmp, os.path.join(args.out, name + ".png"),
+                              decoded_root=os.path.join(tmp, "d"))
             if msg:
                 print("-- %s: %s" % (name, msg))
             else:
