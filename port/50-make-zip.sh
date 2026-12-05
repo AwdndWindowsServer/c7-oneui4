@@ -61,15 +61,23 @@ ui_print("      另请提前备份 EFS / modemst1 / modemst2 / persist。");
 ui_print("首启 3~10 分钟属正常；黑屏卡住请连电脑抓 logcat / dmesg。");
 EOF
 
-log "[3/4] 写入 update-binary（取自 donor OTA 包，arm64）…"
-UPDATE_BIN="$WORK/donor/extracted/META-INF/com/google/android/update-binary"
-if [ ! -s "$UPDATE_BIN" ]; then
-  mkdir -p "$(dirname "$UPDATE_BIN")"
-  unzip -o -q "$WORK/donor/$DONOR_NAME" "META-INF/com/google/android/update-binary" -d "$WORK/donor/extracted"
+log "[3/4] 写入 update-binary …"
+UPDATE_BIN_MODE="${UPDATE_BINARY:-shell}"
+SHELL_UPDATER="$PROJ_ROOT/port/update-binary.sh"
+if [ "$UPDATE_BIN_MODE" = "shell" ] && [ -s "$SHELL_UPDATER" ]; then
+  log "    使用 shell 版 update-binary（dd 直写，兼容 TWRP 3.x）"
+  install -m 0755 "$SHELL_UPDATER" "$ZIPDIR/META-INF/com/google/android/update-binary"
+else
+  log "    使用 donor 的 A12 updater 二进制"
+  UPDATE_BIN="$WORK/donor/extracted/META-INF/com/google/android/update-binary"
+  if [ ! -s "$UPDATE_BIN" ]; then
+    mkdir -p "$(dirname "$UPDATE_BIN")"
+    unzip -o -q "$WORK/donor/$DONOR_NAME" "META-INF/com/google/android/update-binary" -d "$WORK/donor/extracted"
+  fi
+  [ -s "$UPDATE_BIN" ] || die "donor 包里没有 update-binary"
+  cp -f "$UPDATE_BIN" "$ZIPDIR/META-INF/com/google/android/update-binary"
+  chmod 0755 "$ZIPDIR/META-INF/com/google/android/update-binary"
 fi
-[ -s "$UPDATE_BIN" ] || die "donor 包里没有 update-binary"
-cp -f "$UPDATE_BIN" "$ZIPDIR/META-INF/com/google/android/update-binary"
-chmod 0755 "$ZIPDIR/META-INF/com/google/android/update-binary"
 
 log "[4/4] 压缩 zip …"
 ( cd "$ZIPDIR" && zip -r -q -9 "$OUT/$ZIPNAME" . -x '.*' )
