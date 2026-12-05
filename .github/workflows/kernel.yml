@@ -29,6 +29,7 @@ on:
       - "kernel/**"
       - "tools/panel-*.py"
       - "tools/panel-framework-setup.sh"
+      - "tools/fdt-fstab-setup.sh"
       - ".github/workflows/kernel.yml"
 
 permissions:
@@ -89,7 +90,8 @@ jobs:
             case "$s" in
               panel)
                 bash proj/tools/panel-framework-setup.sh "$GITHUB_WORKSPACE/kernel"
-                bash proj/tools/panel-dts-setup.sh "$GITHUB_WORKSPACE/kernel" ;;
+                bash proj/tools/panel-dts-setup.sh "$GITHUB_WORKSPACE/kernel"
+                bash proj/tools/fdt-fstab-setup.sh "$GITHUB_WORKSPACE/kernel" ;;
               touch) bash proj/tools/touch-mip4-setup.sh "$GITHUB_WORKSPACE/kernel" ;;
               battery) bash proj/tools/battery-sm5705-setup.sh "$GITHUB_WORKSPACE/kernel" ;;
               bhy) bash proj/tools/bhy-sensorhub-setup.sh "$GITHUB_WORKSPACE/kernel" ;;

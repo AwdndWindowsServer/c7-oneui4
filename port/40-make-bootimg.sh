@@ -32,6 +32,20 @@ for f in $FSTABS; do
   grep -nE 'system|userdata|vendor' "$f" | head -8 | sed 's/^/      /' || true
 done
 
+# —— C7 DTB 里没有 /firmware/android/fstab 节点，first-stage init 会去读 ramdisk 里的
+#    /first_stage_ramdisk/fstab.<hardware> 或 /fstab.<hardware>（ro.hardware=qcom）。
+#    不补这个文件，内核起来了也挂不上 /system —— 表现为黑屏/无限重启。
+RAMDISK_DIR="$BOOTDIR/ramdisk.dir"
+if [ -z "$FSTABS" ]; then
+  log "    ramdisk 无 fstab —— 注入 C7 的 fstab.qcom（first-stage mount）"
+  mkdir -p "$RAMDISK_DIR/first_stage_ramdisk"
+  install -m 0644 "$PROJ_ROOT/port/fstab.qcom.c7" "$RAMDISK_DIR/fstab.qcom"
+  install -m 0644 "$PROJ_ROOT/port/fstab.qcom.c7" "$RAMDISK_DIR/first_stage_ramdisk/fstab.qcom"
+  log "    注入完成: $(grep -v '^#' "$RAMDISK_DIR/fstab.qcom" | head -2 | tr '\n' ';')"
+else
+  log "    ramdisk 已有 fstab*，跳过注入"
+fi
+
 log "[2/5] 重新打包 ramdisk（newc cpio + gzip）…"
 python3 "$TOOLS/bootimg.py" rd-pack "$BOOTDIR/ramdisk.dir" "$BOOTDIR/ramdisk.cpio"
 gzip -9 -n -c "$BOOTDIR/ramdisk.cpio" > "$BOOTDIR/ramdisk.cpio.gz"
