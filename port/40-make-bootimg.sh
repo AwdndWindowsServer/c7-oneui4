@@ -70,7 +70,9 @@ grep -q 'androidboot.hardware' <<<"$CMDLINE" || CMDLINE="$CMDLINE androidboot.ha
 # androidboot.console=tty0 让 init 也往 VT 上打；串口 ttyMSM0 保留做兜底。
 CMDLINE=$(echo "$CMDLINE" | sed -E 's|androidboot\.console=[^ ]*|androidboot.console=tty0|')
 grep -q 'androidboot.console' <<<"$CMDLINE" || CMDLINE="$CMDLINE androidboot.console=tty0"
-grep -q 'console=tty0' <<<"$CMDLINE" || CMDLINE="$CMDLINE console=tty0"
+# 注意：androidboot.console=tty0 里也含 "console=tty0" 子串，必须按词边界判断，
+# 否则内核根本不会把 printk 输出到 framebuffer console（上一版 test5 就是这么没生效的）。
+grep -qE '(^| )console=tty0( |$)' <<<"$CMDLINE" || CMDLINE="$CMDLINE console=tty0"
 grep -q 'msm_rtb.filter' <<<"$CMDLINE" || CMDLINE="$CMDLINE msm_rtb.filter=0x237 ehci-hcd.park=3"
 CMDLINE=$(echo "$CMDLINE" | sed -E 's/ +/ /g; s/^ //; s/ $//')
 log "    cmdline: $CMDLINE"
