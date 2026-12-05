@@ -66,7 +66,11 @@ CMDLINE="$DONOR_CMDLINE"
 # 首刷调试：permissive 方便看 avc 日志；C7 上 msm8953 通用参数沿用 donor
 grep -q 'androidboot.selinux' <<<"$CMDLINE" || CMDLINE="$CMDLINE androidboot.selinux=permissive"
 grep -q 'androidboot.hardware' <<<"$CMDLINE" || CMDLINE="$CMDLINE androidboot.hardware=qcom"
-grep -q 'androidboot.console' <<<"$CMDLINE" || CMDLINE="$CMDLINE androidboot.console=ttyMSM0"
+# 屏幕上的内核日志：console=tty0 让 printk 走 framebuffer console，
+# androidboot.console=tty0 让 init 也往 VT 上打；串口 ttyMSM0 保留做兜底。
+CMDLINE=$(echo "$CMDLINE" | sed -E 's|androidboot\.console=[^ ]*|androidboot.console=tty0|')
+grep -q 'androidboot.console' <<<"$CMDLINE" || CMDLINE="$CMDLINE androidboot.console=tty0"
+grep -q 'console=tty0' <<<"$CMDLINE" || CMDLINE="$CMDLINE console=tty0"
 grep -q 'msm_rtb.filter' <<<"$CMDLINE" || CMDLINE="$CMDLINE msm_rtb.filter=0x237 ehci-hcd.park=3"
 CMDLINE=$(echo "$CMDLINE" | sed -E 's/ +/ /g; s/^ //; s/ $//')
 log "    cmdline: $CMDLINE"
